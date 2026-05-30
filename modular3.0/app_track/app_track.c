@@ -19,15 +19,19 @@
 #define APP_TRACK_DEFAULT_RECOVER_MS (0U)    /* 转完后先直走多久，再重新回到循迹 */
 #define APP_TRACK_DEFAULT_LEFT_TRIM  (0.89f)  /* 机械右偏补偿：左侧轮按实测比例降速 */
 #define APP_TRACK_DEFAULT_RIGHT_TRIM (1.00f)
+#define APP_TRACK_DEFAULT_CORNER_WAIT_ENABLE (0U)
+#define APP_TRACK_DEFAULT_CORNER_WAIT_MS (0U)
 // 进阶题参数
 #define APP_TRACK_ADV_BASE_DUTY      (26.0f)
 #define APP_TRACK_ADV_KP             (50.0f)
 #define APP_TRACK_ADV_KD             (8.0f)
 #define APP_TRACK_ADV_CENTER_BIAS    (1.3f)
-#define APP_TRACK_ADV_CORNER_ADVANCE_MS (130U)
+#define APP_TRACK_ADV_CORNER_ADVANCE_MS (50U)
 #define APP_TRACK_ADV_RECOVER_MS     (0U)
 #define APP_TRACK_ADV_LEFT_TRIM      (0.95f)
 #define APP_TRACK_ADV_RIGHT_TRIM     (1.00f)
+#define APP_TRACK_ADV_CORNER_WAIT_ENABLE (0U)
+#define APP_TRACK_ADV_CORNER_WAIT_MS (0U)
 #define APP_TRACK_PARAM_GAIN_MAX     (FLT_MAX)
 #define APP_TRACK_PARAM_BIAS_LIMIT   (100.0f)
 #define APP_TRACK_PARAM_TRIM_MAX     (1.50f)
@@ -47,6 +51,7 @@ static uint32_t g_track_state_enter_ms = 0U;
 static uint32_t g_track_start_ms = 0U;
 static uint32_t g_track_stop_ms = 0U;
 static uint32_t g_track_corner_advance_start_ms = 0U;
+static uint32_t g_track_corner_wait_start_ms = 0U;
 static uint32_t g_track_recover_start_ms = 0U;
 static int8_t g_track_corner_dir = 0;
 static uint8_t g_track_target_laps = APP_TRACK_DEFAULT_TARGET_LAPS;
@@ -58,6 +63,8 @@ static float g_track_kp = APP_TRACK_DEFAULT_KP;
 static float g_track_kd = APP_TRACK_DEFAULT_KD;
 static float g_track_center_bias = APP_TRACK_DEFAULT_CENTER_BIAS;
 static uint32_t g_track_corner_advance_ms = APP_TRACK_DEFAULT_CORNER_ADVANCE_MS;
+static uint8_t g_track_corner_wait_enable = APP_TRACK_DEFAULT_CORNER_WAIT_ENABLE;
+static uint32_t g_track_corner_wait_ms = APP_TRACK_DEFAULT_CORNER_WAIT_MS;
 static uint32_t g_track_recover_ms = APP_TRACK_DEFAULT_RECOVER_MS;
 static float g_track_left_trim = APP_TRACK_DEFAULT_LEFT_TRIM;
 static float g_track_right_trim = APP_TRACK_DEFAULT_RIGHT_TRIM;
@@ -75,12 +82,15 @@ static void Track_ApplyTuning(float base_duty,
                               float kd,
                               float center_bias,
                               uint32_t corner_advance_ms,
+                              uint8_t corner_wait_enable,
+                              uint32_t corner_wait_ms,
                               uint32_t recover_ms,
                               float left_trim,
                               float right_trim);
 static float Track_Clamp(float value, float min_value, float max_value);
 static void Track_ApplyFollowControl(void);
 static void Track_SetAutoDuty(float left_duty, float right_duty);
+static void Track_AdvanceToTurnOrWait(uint32_t now_ms);
 static uint8_t Track_StartLatchedTurn(void);
 static int8_t Track_FilterCornerDirection(int8_t detected_dir);
 
@@ -142,6 +152,14 @@ void Track_Poll(void)
         Track_SetAutoDuty(g_track_base_duty, g_track_base_duty);
         if ((uint32_t)(now_ms - g_track_corner_advance_start_ms) >= g_track_corner_advance_ms)
         {
+            Track_AdvanceToTurnOrWait(now_ms);
+        }
+        return;
+
+    case TRACK_STATE_CORNER_WAIT:
+        Motion_Stop();
+        if ((uint32_t)(now_ms - g_track_corner_wait_start_ms) >= g_track_corner_wait_ms)
+        {
             (void)Track_StartLatchedTurn();
         }
         return;
@@ -178,6 +196,7 @@ void Track_Poll(void)
             Track_EnterState(TRACK_STATE_LINE_FOLLOW);
             g_track_corner_dir = 0;
             g_track_corner_advance_start_ms = 0U;
+            g_track_corner_wait_start_ms = 0U;
             g_track_last_correction = 0.0f;
             g_track_last_line_correction = 0.0f;
             PID_Core_Reset(&g_track_pid);
@@ -202,6 +221,7 @@ void Track_Poll(void)
         {
             g_track_corner_dir = corner_dir;
             g_track_corner_advance_start_ms = now_ms;
+            g_track_corner_wait_start_ms = 0U;
             g_track_last_correction = 0.0f;
             g_track_last_line_correction = 0.0f;
             PID_Core_Reset(&g_track_pid);
@@ -209,7 +229,7 @@ void Track_Poll(void)
             Track_SetAutoDuty(g_track_base_duty, g_track_base_duty);
             if (g_track_corner_advance_ms == 0U)
             {
-                (void)Track_StartLatchedTurn();
+                Track_AdvanceToTurnOrWait(now_ms);
             }
             return;
         }
@@ -257,6 +277,8 @@ const char *Track_GetStateName(void)
         return "LINE_FOLLOW";
     case TRACK_STATE_CORNER_ADVANCE:
         return "CORNER_ADVANCE";
+    case TRACK_STATE_CORNER_WAIT:
+        return "CORNER_WAIT";
     case TRACK_STATE_TURNING:
         return "TURNING";
     case TRACK_STATE_RECOVER_LINE:
@@ -363,6 +385,8 @@ uint8_t Track_ApplyPreset(Track_Preset_t preset)
                           APP_TRACK_DEFAULT_KD,
                           APP_TRACK_DEFAULT_CENTER_BIAS,
                           APP_TRACK_DEFAULT_CORNER_ADVANCE_MS,
+                          APP_TRACK_DEFAULT_CORNER_WAIT_ENABLE,
+                          APP_TRACK_DEFAULT_CORNER_WAIT_MS,
                           APP_TRACK_DEFAULT_RECOVER_MS,
                           APP_TRACK_DEFAULT_LEFT_TRIM,
                           APP_TRACK_DEFAULT_RIGHT_TRIM);
@@ -375,6 +399,8 @@ uint8_t Track_ApplyPreset(Track_Preset_t preset)
                           APP_TRACK_ADV_KD,
                           APP_TRACK_ADV_CENTER_BIAS,
                           APP_TRACK_ADV_CORNER_ADVANCE_MS,
+                          APP_TRACK_ADV_CORNER_WAIT_ENABLE,
+                          APP_TRACK_ADV_CORNER_WAIT_MS,
                           APP_TRACK_ADV_RECOVER_MS,
                           APP_TRACK_ADV_LEFT_TRIM,
                           APP_TRACK_ADV_RIGHT_TRIM);
@@ -452,6 +478,20 @@ uint8_t Track_SetParam(const char *name, float value)
         return 1U;
     }
 
+    if (strcmp(name, "CORNER_WAIT_ENABLE") == 0)
+    {
+        g_track_corner_wait_enable = (uint8_t)(Track_Clamp(value, 0.0f, 1.0f) >= 0.5f);
+        g_track_preset = TRACK_PRESET_CUSTOM;
+        return 1U;
+    }
+
+    if (strcmp(name, "CORNER_WAIT_MS") == 0)
+    {
+        g_track_corner_wait_ms = (uint32_t)Track_Clamp(value, 0.0f, APP_TRACK_PARAM_TIME_MS_MAX);
+        g_track_preset = TRACK_PRESET_CUSTOM;
+        return 1U;
+    }
+
     if (strcmp(name, "RECOVER_MS") == 0)
     {
         g_track_recover_ms = (uint32_t)Track_Clamp(value, 0.0f, APP_TRACK_PARAM_TIME_MS_MAX); /* 大了出弯更稳，小了更快回循迹 */
@@ -518,6 +558,18 @@ uint8_t Track_GetParam(const char *name, float *value)
         return 1U;
     }
 
+    if (strcmp(name, "CORNER_WAIT_ENABLE") == 0)
+    {
+        *value = (float)g_track_corner_wait_enable;
+        return 1U;
+    }
+
+    if (strcmp(name, "CORNER_WAIT_MS") == 0)
+    {
+        *value = (float)g_track_corner_wait_ms;
+        return 1U;
+    }
+
     if (strcmp(name, "RECOVER_MS") == 0)
     {
         *value = (float)g_track_recover_ms;
@@ -550,6 +602,7 @@ void Track_FormatStatus(char *buffer, size_t buffer_size, const char *prefix)
     uint32_t now_ms;
     uint32_t state_elapsed_ms;
     uint32_t advance_left_ms = 0U;
+    uint32_t wait_left_ms = 0U;
 
     if ((buffer == (char *)0) || (buffer_size == 0U))
     {
@@ -573,10 +626,20 @@ void Track_FormatStatus(char *buffer, size_t buffer_size, const char *prefix)
             advance_left_ms = (uint32_t)(g_track_corner_advance_ms - advance_elapsed_ms);
         }
     }
+    else if (g_track_state == TRACK_STATE_CORNER_WAIT)
+    {
+        uint32_t wait_elapsed_ms;
+
+        wait_elapsed_ms = (uint32_t)(now_ms - g_track_corner_wait_start_ms);
+        if (wait_elapsed_ms < g_track_corner_wait_ms)
+        {
+            wait_left_ms = (uint32_t)(g_track_corner_wait_ms - wait_elapsed_ms);
+        }
+    }
 
     (void)snprintf(buffer,
                    buffer_size,
-                   "%s TRACK state=%s preset=%s laps=%u/%u corners=%u elapsed=%lu state_ms=%lu raw=0x%02X norm=%.3f corner=%d stop=%s base=%.1f kp=%.1f kd=%.1f center_bias=%.2f corner_advance_ms=%lu advance_left_ms=%lu recover_ms=%lu trim=%.3f/%.3f corr=%.1f line=%.1f",
+                   "%s TRACK state=%s preset=%s laps=%u/%u corners=%u elapsed=%lu state_ms=%lu raw=0x%02X norm=%.3f corner=%d stop=%s base=%.1f kp=%.1f kd=%.1f center_bias=%.2f corner_advance_ms=%lu advance_left_ms=%lu corner_wait_enable=%u corner_wait_ms=%lu wait_left_ms=%lu recover_ms=%lu trim=%.3f/%.3f corr=%.1f line=%.1f",
                    prefix,
                    Track_GetStateName(),
                    Track_GetPresetName(),
@@ -595,6 +658,9 @@ void Track_FormatStatus(char *buffer, size_t buffer_size, const char *prefix)
                    g_track_center_bias,
                    (unsigned long)g_track_corner_advance_ms,
                    (unsigned long)advance_left_ms,
+                   (unsigned int)g_track_corner_wait_enable,
+                   (unsigned long)g_track_corner_wait_ms,
+                   (unsigned long)wait_left_ms,
                    (unsigned long)g_track_recover_ms,
                    g_track_left_trim,
                    g_track_right_trim,
@@ -615,6 +681,7 @@ static void Track_ResetProgress(void)
     g_track_laps_done = 0U;
     g_track_corner_dir = 0;
     g_track_corner_advance_start_ms = 0U;
+    g_track_corner_wait_start_ms = 0U;
     g_track_recover_start_ms = 0U;
     g_track_last_correction = 0.0f;
     g_track_last_line_correction = 0.0f;
@@ -627,6 +694,7 @@ static void Track_StopWithReason(Track_State_t stop_state, Track_StopReason_t re
     PID_Core_Reset(&g_track_pid);
     g_track_corner_dir = 0;
     g_track_corner_advance_start_ms = 0U;
+    g_track_corner_wait_start_ms = 0U;
     g_track_recover_start_ms = 0U;
     g_track_last_correction = 0.0f;
     g_track_last_line_correction = 0.0f;
@@ -665,6 +733,8 @@ static void Track_ApplyTuning(float base_duty,
                               float kd,
                               float center_bias,
                               uint32_t corner_advance_ms,
+                              uint8_t corner_wait_enable,
+                              uint32_t corner_wait_ms,
                               uint32_t recover_ms,
                               float left_trim,
                               float right_trim)
@@ -678,6 +748,10 @@ static void Track_ApplyTuning(float base_duty,
     g_track_corner_advance_ms = (uint32_t)Track_Clamp((float)corner_advance_ms,
                                                       0.0f,
                                                       APP_TRACK_PARAM_TIME_MS_MAX);
+    g_track_corner_wait_enable = (uint8_t)(corner_wait_enable != 0U);
+    g_track_corner_wait_ms = (uint32_t)Track_Clamp((float)corner_wait_ms,
+                                                   0.0f,
+                                                   APP_TRACK_PARAM_TIME_MS_MAX);
     g_track_recover_ms = (uint32_t)Track_Clamp((float)recover_ms,
                                                0.0f,
                                                APP_TRACK_PARAM_TIME_MS_MAX);
@@ -744,11 +818,25 @@ static void Track_SetAutoDuty(float left_duty, float right_duty)
     Motion_SetDuty4(trimmed_left, trimmed_right, trimmed_left, trimmed_right);
 }
 
+static void Track_AdvanceToTurnOrWait(uint32_t now_ms)
+{
+    if (g_track_corner_wait_enable != 0U)
+    {
+        Motion_Stop();
+        g_track_corner_wait_start_ms = now_ms;
+        Track_EnterState(TRACK_STATE_CORNER_WAIT);
+        return;
+    }
+
+    (void)Track_StartLatchedTurn();
+}
+
 static uint8_t Track_StartLatchedTurn(void)
 {
     if (Turn_Start(g_track_corner_dir) != 0U)
     {
         g_track_corner_advance_start_ms = 0U;
+        g_track_corner_wait_start_ms = 0U;
         Track_EnterState(TRACK_STATE_TURNING);
         return 1U;
     }

@@ -2,6 +2,7 @@
 
 #include "app_imu.h"
 #include "app_motion.h"
+#include "pid_core.h"
 
 #include <float.h>
 #include <stdio.h>
@@ -12,20 +13,30 @@
 #define APP_TURN_RATE_POINT_STEP_DEG  (15.0f)
 #define APP_TURN_RATE_POINT_COUNT     (7U)
 #define APP_TURN_RATE_POINT_LAST      (APP_TURN_RATE_POINT_COUNT - 1U)
-#define APP_TURN_MIN_RATE_SCALE       (0.35f)
 #define APP_TURN_SETTLE_MAX_MS        (250U)
 
-#define APP_TURN_DEFAULT_OUT_DUTY  (42.0f)  /* 外侧轮前进 duty，越大转得越快 */
-#define APP_TURN_DEFAULT_IN_DUTY   (-1.5f)  /* 内侧轮反转 duty，越负越像原地甩弯 */
-#define APP_TURN_DEFAULT_ANGLE_DEG (85.0f)  /* JY61P yaw 目标角度，决定转多少 */
+#define APP_TURN_DEFAULT_OUT_DUTY  (55.0f)  /* 外侧轮前进 duty，越大转得越快 */
+#define APP_TURN_DEFAULT_IN_DUTY   (-4.0f)  /* 内侧轮反转 duty，越负越像原地甩弯 */
+#define APP_TURN_DEFAULT_ANGLE_DEG (95.0f)  /* JY61P yaw 目标角度，决定转多少 */
 #define APP_TURN_DEFAULT_MAX_MS    (90000U)   /* 转弯超时保护，防止 IMU/轮子异常一直转 */
-#define APP_TURN_DEFAULT_RAMP_DUTY (1.0f)   /* 每 10ms 最大 duty 改变量，降低输出台阶 */
+#define APP_TURN_DEFAULT_RAMP_DUTY (3.0f)   /* 每 10ms 最大 duty 改变量，降低输出台阶 */
 #define APP_TURN_DEFAULT_RATE_SCALE (0.60f) /* 角速度曲线整体倍率，>1 更快，<1 更稳 */
-#define APP_TURN_DEFAULT_RATE_KP   (0.015f) /* 超过角速度限制后 duty 收缩强度 */
+#define APP_TURN_DEFAULT_RATE_KP   (0.0100f) /* 超过角速度限制后 duty 收缩强度 */
 #define APP_TURN_DEFAULT_STOP_RATE (25.0f)  /* settle 阶段认为车身基本停稳的 gyro_z 阈值 */
+#define APP_TURN_DEFAULT_RATE_ENABLE (1U)
+#define APP_TURN_DEFAULT_RATE_KI   (0.0000f)
+#define APP_TURN_DEFAULT_RATE_KD   (0.0000f)
+#define APP_TURN_DEFAULT_RATE_MIN_SCALE (0.75f)
+#define APP_TURN_DEFAULT_RATE_MAX_SCALE (1.15f)
+#define APP_TURN_DEFAULT_RATE_I_LIMIT (600.0f)
+#define APP_TURN_DEFAULT_RATE_FILTER (0.30f)
 #define APP_TURN_PARAM_TIME_MS_MAX (4294967040.0f)
 #define APP_TURN_PARAM_RATE_MAX    (720.0f)
 #define APP_TURN_PARAM_RATE_SCALE_MAX (3.0f)
+#define APP_TURN_PARAM_RATE_GAIN_MAX  (0.10f)
+#define APP_TURN_PARAM_RATE_I_LIMIT_MAX (100000.0f)
+#define APP_TURN_RATE_DELTA_MIN_DEG (0.05f)
+#define APP_TURN_RATE_STALE_MS      (80U)
 
 typedef enum
 {
@@ -54,14 +65,27 @@ static uint32_t g_turn_max_turn_ms = APP_TURN_DEFAULT_MAX_MS;
 static float g_turn_ramp_duty = APP_TURN_DEFAULT_RAMP_DUTY;
 static float g_turn_rate_scale = APP_TURN_DEFAULT_RATE_SCALE;
 static float g_turn_rate_kp = APP_TURN_DEFAULT_RATE_KP;
+static uint8_t g_turn_rate_enable = APP_TURN_DEFAULT_RATE_ENABLE;
+static float g_turn_rate_ki = APP_TURN_DEFAULT_RATE_KI;
+static float g_turn_rate_kd = APP_TURN_DEFAULT_RATE_KD;
+static float g_turn_rate_min_scale = APP_TURN_DEFAULT_RATE_MIN_SCALE;
+static float g_turn_rate_max_scale = APP_TURN_DEFAULT_RATE_MAX_SCALE;
+static float g_turn_rate_i_limit = APP_TURN_DEFAULT_RATE_I_LIMIT;
+static float g_turn_rate_filter = APP_TURN_DEFAULT_RATE_FILTER;
 static float g_turn_stop_rate_dps = APP_TURN_DEFAULT_STOP_RATE;
 static float g_turn_rate_curve_dps[APP_TURN_RATE_POINT_COUNT] = {
-    25.0f, 70.0f, 115.0f, 155.0f, 190.0f, 220.0f, 220.0f
+    30.0f, 30.0f, 30.0f, 45.0f, 60.0f, 75.0f, 75.0f
 };
 static float g_turn_rate_limit_dps = 0.0f;
+static float g_turn_rate_measured_dps = 0.0f;
+static float g_turn_rate_error_dps = 0.0f;
+static float g_turn_rate_pid_output = 0.0f;
+static float g_turn_rate_last_progress_deg = 0.0f;
+static uint32_t g_turn_rate_last_sample_ms = 0U;
 static float g_turn_output_scale = 1.0f;
 static float g_turn_applied_out_duty = 0.0f;
 static float g_turn_applied_in_duty = 0.0f;
+static PID_Handle_t g_turn_rate_pid;
 
 static float Turn_NormalizeAngle180(float angle_deg);
 static float Turn_Clamp(float value, float min_value, float max_value);
@@ -74,6 +98,9 @@ static void Turn_EnterSettle(void);
 static uint8_t Turn_IsSettled(uint32_t now_ms);
 static float Turn_LookupRateLimitDps(float remaining_deg);
 static float Turn_CalculateOutputScale(float gyro_abs_dps, float rate_limit_dps);
+static void Turn_UpdateMeasuredRate(uint32_t now_ms);
+static float Turn_CalculateClosedLoopScale(float target_rate_dps, float measured_rate_dps);
+static void Turn_ApplyRatePidParams(void);
 static void Turn_LoadInitialAppliedOutput(void);
 static void Turn_ApplyCurrentOutput(void);
 static void Turn_ApplyTargetOutput(float target_out_duty, float target_in_duty);
@@ -102,11 +129,25 @@ void Turn_Init(void)
     g_turn_ramp_duty = APP_TURN_DEFAULT_RAMP_DUTY;
     g_turn_rate_scale = APP_TURN_DEFAULT_RATE_SCALE;
     g_turn_rate_kp = APP_TURN_DEFAULT_RATE_KP;
+    g_turn_rate_enable = APP_TURN_DEFAULT_RATE_ENABLE;
+    g_turn_rate_ki = APP_TURN_DEFAULT_RATE_KI;
+    g_turn_rate_kd = APP_TURN_DEFAULT_RATE_KD;
+    g_turn_rate_min_scale = APP_TURN_DEFAULT_RATE_MIN_SCALE;
+    g_turn_rate_max_scale = APP_TURN_DEFAULT_RATE_MAX_SCALE;
+    g_turn_rate_i_limit = APP_TURN_DEFAULT_RATE_I_LIMIT;
+    g_turn_rate_filter = APP_TURN_DEFAULT_RATE_FILTER;
     g_turn_stop_rate_dps = APP_TURN_DEFAULT_STOP_RATE;
     g_turn_rate_limit_dps = 0.0f;
+    g_turn_rate_measured_dps = 0.0f;
+    g_turn_rate_error_dps = 0.0f;
+    g_turn_rate_pid_output = 0.0f;
+    g_turn_rate_last_progress_deg = 0.0f;
+    g_turn_rate_last_sample_ms = 0U;
     g_turn_output_scale = 1.0f;
     g_turn_applied_out_duty = 0.0f;
     g_turn_applied_in_duty = 0.0f;
+    Turn_ApplyRatePidParams();
+    PID_Core_Reset(&g_turn_rate_pid);
     Turn_ResetRateCurve();
 }
 
@@ -138,6 +179,7 @@ void Turn_Poll(void)
     }
 
     Turn_UpdateMeasurements();
+    Turn_UpdateMeasuredRate(now_ms);
     elapsed_ms = (uint32_t)(now_ms - g_turn_start_ms);
 
     if (elapsed_ms >= g_turn_max_turn_ms)
@@ -157,9 +199,19 @@ void Turn_Poll(void)
             return;
         }
 
-        gyro_abs_dps = Turn_Abs(g_turn_current_gyro_z_dps);
+        gyro_abs_dps = Turn_Abs(g_turn_rate_measured_dps);
         g_turn_rate_limit_dps = Turn_LookupRateLimitDps(g_turn_remaining_deg);
-        g_turn_output_scale = Turn_CalculateOutputScale(gyro_abs_dps, g_turn_rate_limit_dps);
+        g_turn_rate_error_dps = g_turn_rate_limit_dps - g_turn_rate_measured_dps;
+        if (g_turn_rate_enable != 0U)
+        {
+            g_turn_output_scale = Turn_CalculateClosedLoopScale(g_turn_rate_limit_dps,
+                                                                g_turn_rate_measured_dps);
+        }
+        else
+        {
+            g_turn_rate_pid_output = 0.0f;
+            g_turn_output_scale = Turn_CalculateOutputScale(gyro_abs_dps, g_turn_rate_limit_dps);
+        }
         target_out_duty = Turn_Clamp(g_turn_out_duty * g_turn_output_scale, 0.0f, 100.0f);
         target_in_duty = Turn_Clamp(g_turn_in_duty * g_turn_output_scale, -100.0f, 0.0f);
         Turn_ApplyTargetOutput(target_out_duty, target_in_duty);
@@ -201,7 +253,13 @@ uint8_t Turn_Start(int8_t direction)
     g_turn_progress_deg = 0.0f;
     g_turn_remaining_deg = g_turn_angle_deg;
     g_turn_rate_limit_dps = Turn_LookupRateLimitDps(g_turn_remaining_deg);
+    g_turn_rate_measured_dps = 0.0f;
+    g_turn_rate_error_dps = g_turn_rate_limit_dps - g_turn_rate_measured_dps;
+    g_turn_rate_pid_output = 0.0f;
+    g_turn_rate_last_progress_deg = g_turn_progress_deg;
+    g_turn_rate_last_sample_ms = g_turn_start_ms;
     g_turn_output_scale = 1.0f;
+    PID_Core_Reset(&g_turn_rate_pid);
     Turn_LoadInitialAppliedOutput();
     Turn_ApplyCurrentOutput();
     return 1U;
@@ -215,7 +273,13 @@ void Turn_Stop(void)
     g_turn_settle_start_ms = 0U;
     g_turn_applied_out_duty = 0.0f;
     g_turn_applied_in_duty = 0.0f;
+    g_turn_rate_measured_dps = 0.0f;
+    g_turn_rate_error_dps = 0.0f;
+    g_turn_rate_pid_output = 0.0f;
+    g_turn_rate_last_progress_deg = 0.0f;
+    g_turn_rate_last_sample_ms = 0U;
     g_turn_output_scale = 1.0f;
+    PID_Core_Reset(&g_turn_rate_pid);
     Motion_Stop();
 }
 
@@ -290,6 +354,57 @@ uint8_t Turn_SetParam(const char *name, float value)
     if (strcmp(name, "TURN_RATE_KP") == 0)
     {
         g_turn_rate_kp = Turn_Clamp(value, 0.0f, 0.10f); /* 超速后 duty 收缩强度，0 表示只用斜坡 */
+        Turn_ApplyRatePidParams();
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_ENABLE") == 0)
+    {
+        g_turn_rate_enable = (uint8_t)(Turn_Clamp(value, 0.0f, 1.0f) >= 0.5f);
+        PID_Core_Reset(&g_turn_rate_pid);
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_KI") == 0)
+    {
+        g_turn_rate_ki = Turn_Clamp(value, 0.0f, APP_TURN_PARAM_RATE_GAIN_MAX);
+        Turn_ApplyRatePidParams();
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_KD") == 0)
+    {
+        g_turn_rate_kd = Turn_Clamp(value, 0.0f, APP_TURN_PARAM_RATE_GAIN_MAX);
+        Turn_ApplyRatePidParams();
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_MIN_SCALE") == 0)
+    {
+        g_turn_rate_min_scale = Turn_Clamp(value, 0.0f, g_turn_rate_max_scale);
+        Turn_ApplyRatePidParams();
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_MAX_SCALE") == 0)
+    {
+        g_turn_rate_max_scale = Turn_Clamp(value,
+                                           g_turn_rate_min_scale,
+                                           APP_TURN_PARAM_RATE_SCALE_MAX);
+        Turn_ApplyRatePidParams();
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_I_LIMIT") == 0)
+    {
+        g_turn_rate_i_limit = Turn_Clamp(value, 0.0f, APP_TURN_PARAM_RATE_I_LIMIT_MAX);
+        Turn_ApplyRatePidParams();
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_FILTER") == 0)
+    {
+        g_turn_rate_filter = Turn_Clamp(value, 0.05f, 1.0f);
         return 1U;
     }
 
@@ -356,6 +471,48 @@ uint8_t Turn_GetParam(const char *name, float *value)
         return 1U;
     }
 
+    if (strcmp(name, "TURN_RATE_ENABLE") == 0)
+    {
+        *value = (float)g_turn_rate_enable;
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_KI") == 0)
+    {
+        *value = g_turn_rate_ki;
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_KD") == 0)
+    {
+        *value = g_turn_rate_kd;
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_MIN_SCALE") == 0)
+    {
+        *value = g_turn_rate_min_scale;
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_MAX_SCALE") == 0)
+    {
+        *value = g_turn_rate_max_scale;
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_I_LIMIT") == 0)
+    {
+        *value = g_turn_rate_i_limit;
+        return 1U;
+    }
+
+    if (strcmp(name, "TURN_RATE_FILTER") == 0)
+    {
+        *value = g_turn_rate_filter;
+        return 1U;
+    }
+
     if (strcmp(name, "TURN_STOP_RATE") == 0)
     {
         *value = g_turn_stop_rate_dps;
@@ -395,7 +552,7 @@ void Turn_FormatStatus(char *buffer, size_t buffer_size, const char *prefix)
 
     (void)snprintf(buffer,
                    buffer_size,
-                   "%s TURN active=%u phase=%s dir=%s prog=%.1f remain=%.1f target=%.1f yaw=%.1f gyro_z=%.1f rate_lim=%.1f scale=%.2f out=%.1f in=%.1f timeout=%u",
+                   "%s TURN active=%u phase=%s dir=%s prog=%.1f remain=%.1f target=%.1f yaw=%.1f gyro_z=%.1f rate_en=%u rate_lim=%.1f rate_meas=%.1f rate_err=%.1f rate_pid=%.3f scale=%.2f out=%.1f in=%.1f timeout=%u",
                    prefix,
                    (unsigned int)g_turn_active,
                    Turn_GetPhaseName(),
@@ -405,7 +562,11 @@ void Turn_FormatStatus(char *buffer, size_t buffer_size, const char *prefix)
                    g_turn_angle_deg,
                    g_turn_current_yaw_deg,
                    g_turn_current_gyro_z_dps,
+                   (unsigned int)g_turn_rate_enable,
                    g_turn_rate_limit_dps,
+                   g_turn_rate_measured_dps,
+                   g_turn_rate_error_dps,
+                   g_turn_rate_pid_output,
                    g_turn_output_scale,
                    g_turn_applied_out_duty,
                    g_turn_applied_in_duty,
@@ -482,13 +643,13 @@ static float Turn_RampToward(float current, float target, float step)
 
 static void Turn_ResetRateCurve(void)
 {
-    g_turn_rate_curve_dps[0] = 25.0f;
-    g_turn_rate_curve_dps[1] = 70.0f;
-    g_turn_rate_curve_dps[2] = 115.0f;
-    g_turn_rate_curve_dps[3] = 155.0f;
-    g_turn_rate_curve_dps[4] = 190.0f;
-    g_turn_rate_curve_dps[5] = 220.0f;
-    g_turn_rate_curve_dps[6] = 220.0f;
+    g_turn_rate_curve_dps[0] = 30.0f;
+    g_turn_rate_curve_dps[1] = 30.0f;
+    g_turn_rate_curve_dps[2] = 30.0f;
+    g_turn_rate_curve_dps[3] = 45.0f;
+    g_turn_rate_curve_dps[4] = 60.0f;
+    g_turn_rate_curve_dps[5] = 75.0f;
+    g_turn_rate_curve_dps[6] = 75.0f;
 }
 
 static const char *Turn_GetPhaseName(void)
@@ -531,14 +692,17 @@ static void Turn_EnterSettle(void)
     g_turn_phase = TURN_PHASE_SETTLE;
     g_turn_settle_start_ms = HAL_GetTick();
     g_turn_rate_limit_dps = g_turn_stop_rate_dps;
+    g_turn_rate_error_dps = 0.0f;
+    g_turn_rate_pid_output = 0.0f;
     g_turn_output_scale = 0.0f;
+    PID_Core_Reset(&g_turn_rate_pid);
 }
 
 static uint8_t Turn_IsSettled(uint32_t now_ms)
 {
     if ((Turn_Abs(g_turn_applied_out_duty) <= 0.01f) &&
         (Turn_Abs(g_turn_applied_in_duty) <= 0.01f) &&
-        ((Turn_Abs(g_turn_current_gyro_z_dps) <= g_turn_stop_rate_dps) ||
+        ((Turn_Abs(g_turn_rate_measured_dps) <= g_turn_stop_rate_dps) ||
          ((uint32_t)(now_ms - g_turn_settle_start_ms) >= APP_TURN_SETTLE_MAX_MS)))
     {
         return 1U;
@@ -589,7 +753,74 @@ static float Turn_CalculateOutputScale(float gyro_abs_dps, float rate_limit_dps)
     }
 
     scale = 1.0f - (over_dps * g_turn_rate_kp);
-    return Turn_Clamp(scale, APP_TURN_MIN_RATE_SCALE, 1.0f);
+    return Turn_Clamp(scale, APP_TURN_DEFAULT_RATE_MIN_SCALE, 1.0f);
+}
+
+static void Turn_UpdateMeasuredRate(uint32_t now_ms)
+{
+    uint32_t dt_ms;
+    float progress_delta_deg;
+    float filter;
+    float rate_dps;
+
+    if (g_turn_rate_last_sample_ms == 0U)
+    {
+        g_turn_rate_last_sample_ms = now_ms;
+        g_turn_rate_last_progress_deg = g_turn_progress_deg;
+        g_turn_rate_measured_dps = 0.0f;
+        return;
+    }
+
+    dt_ms = (uint32_t)(now_ms - g_turn_rate_last_sample_ms);
+    if (dt_ms == 0U)
+    {
+        return;
+    }
+
+    progress_delta_deg = g_turn_progress_deg - g_turn_rate_last_progress_deg;
+    filter = Turn_Clamp(g_turn_rate_filter, 0.05f, 1.0f);
+    if (Turn_Abs(progress_delta_deg) < APP_TURN_RATE_DELTA_MIN_DEG)
+    {
+        if (dt_ms >= APP_TURN_RATE_STALE_MS)
+        {
+            g_turn_rate_measured_dps += (0.0f - g_turn_rate_measured_dps) * filter;
+        }
+        return;
+    }
+
+    rate_dps = (progress_delta_deg * 1000.0f) / (float)dt_ms;
+    rate_dps = Turn_Clamp(rate_dps, -APP_TURN_PARAM_RATE_MAX, APP_TURN_PARAM_RATE_MAX);
+    g_turn_rate_measured_dps += (rate_dps - g_turn_rate_measured_dps) * filter;
+    g_turn_rate_last_progress_deg = g_turn_progress_deg;
+    g_turn_rate_last_sample_ms = now_ms;
+}
+
+static float Turn_CalculateClosedLoopScale(float target_rate_dps, float measured_rate_dps)
+{
+    g_turn_rate_pid_output = PID_Core_Calculate(&g_turn_rate_pid,
+                                                target_rate_dps,
+                                                measured_rate_dps,
+                                                0.0f);
+    return Turn_Clamp(1.0f + g_turn_rate_pid_output,
+                      g_turn_rate_min_scale,
+                      g_turn_rate_max_scale);
+}
+
+static void Turn_ApplyRatePidParams(void)
+{
+    PID_Params_t params;
+
+    (void)memset(&params, 0, sizeof(params));
+    params.kp = g_turn_rate_kp;
+    params.ki = g_turn_rate_ki;
+    params.kd = g_turn_rate_kd;
+    params.integral_min = -g_turn_rate_i_limit;
+    params.integral_max = g_turn_rate_i_limit;
+    params.output_min = g_turn_rate_min_scale - 1.0f;
+    params.output_max = g_turn_rate_max_scale - 1.0f;
+    params.deadband = 0.0f;
+    params.deadband_mode = PID_DEADBAND_MODE_CLEAR;
+    g_turn_rate_pid.params = params;
 }
 
 static void Turn_LoadInitialAppliedOutput(void)

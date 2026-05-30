@@ -346,6 +346,10 @@ void Aim_UpdateTrackHint(Track_State_t track_state,
         g_aim_turn_prefeed_done = 0U;
         g_aim_recover_filter_cleared = 0U;
     }
+    else if (track_state == TRACK_STATE_CORNER_WAIT)
+    {
+        g_aim_recover_filter_cleared = 0U;
+    }
     else if (track_state == TRACK_STATE_TURNING)
     {
         g_aim_turn_last_feed_progress_deg = turn_progress_deg;
@@ -1167,6 +1171,7 @@ static void Aim_ResetDynamicTrack(void)
 static uint8_t Aim_TrackHintIsTurnPhase(void)
 {
     return (uint8_t)((g_aim_hint_track_state == TRACK_STATE_CORNER_ADVANCE) ||
+                     (g_aim_hint_track_state == TRACK_STATE_CORNER_WAIT) ||
                      (g_aim_hint_track_state == TRACK_STATE_TURNING) ||
                      (g_aim_hint_track_state == TRACK_STATE_RECOVER_LINE));
 }
@@ -1447,7 +1452,8 @@ static void Aim_RunTrack(void)
     g_aim_track_miss_start_ms = 0U;
     g_aim_last_error = AIM_ERR_NONE;
 
-    if (g_aim_hint_track_state == TRACK_STATE_CORNER_ADVANCE)
+    if ((g_aim_hint_track_state == TRACK_STATE_CORNER_ADVANCE) ||
+        (g_aim_hint_track_state == TRACK_STATE_CORNER_WAIT))
     {
         (void)Aim_HandleTurnPrefeed(now_ms);
         return;

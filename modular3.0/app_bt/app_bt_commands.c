@@ -24,6 +24,8 @@ static uint8_t BT_ParseNameValue(char *text, char **name, float *value);
 static uint8_t BT_ParseUint32(const char *text, uint32_t *value);
 static void BT_SendStatus(void);
 static void BT_SendParams(void);
+static void BT_SendTurnRateParams(void);
+static void BT_SendTurnRatePidParams(void);
 static void BT_SendSetResult(const char *name, float value);
 static uint8_t BT_SetWhitelistedParam(const char *name, float value);
 static uint8_t BT_ParseTaskQuestion(const char *text, uint8_t *question_id);
@@ -567,6 +569,18 @@ void BT_ProcessLine(char *line)
         return;
     }
 
+    if (strcmp(cmd, "GET1") == 0)
+    {
+        BT_SendTurnRateParams();
+        return;
+    }
+
+    if (strcmp(cmd, "GET2") == 0)
+    {
+        BT_SendTurnRatePidParams();
+        return;
+    }
+
     if ((strncmp(cmd, "SET", 3U) == 0) && (BT_IsSpace(cmd[3]) != 0U))
     {
         if (BT_ParseNameValue(&cmd[3], &param_name, &value) == 0U)
@@ -1010,6 +1024,8 @@ static void BT_SendParams(void)
     float kd = 0.0f;
     float center_bias = 0.0f;
     float corner_advance_ms = 0.0f;
+    float corner_wait_enable = 0.0f;
+    float corner_wait_ms = 0.0f;
     float turn_out = 0.0f;
     float turn_in = 0.0f;
     float turn_angle = 0.0f;
@@ -1045,6 +1061,8 @@ static void BT_SendParams(void)
     (void)Track_GetParam("KD", &kd);
     (void)Track_GetParam("CENTER_BIAS", &center_bias);
     (void)Track_GetParam("CORNER_ADVANCE_MS", &corner_advance_ms);
+    (void)Track_GetParam("CORNER_WAIT_ENABLE", &corner_wait_enable);
+    (void)Track_GetParam("CORNER_WAIT_MS", &corner_wait_ms);
     (void)Turn_GetParam("TURN_OUT", &turn_out);
     (void)Turn_GetParam("TURN_IN", &turn_in);
     (void)Turn_GetParam("TURN_ANGLE", &turn_angle);
@@ -1077,12 +1095,14 @@ static void BT_SendParams(void)
 
     (void)snprintf(response,
                    sizeof(response),
-                   "OK BASE=%.1f KP=%.1f KD=%.1f CENTER_BIAS=%.2f CORNER_ADVANCE_MS=%.0f TURN_OUT=%.1f TURN_IN=%.1f TURN_ANGLE=%.1f TURN_RAMP=%.1f TURN_RATE_SCALE=%.2f TURN_RATE_KP=%.4f TURN_STOP_RATE=%.1f TURN_R0=%.0f TURN_R15=%.0f TURN_R30=%.0f TURN_R45=%.0f TURN_R60=%.0f TURN_R75=%.0f TURN_R90=%.0f RECOVER_MS=%.0f MAX_TURN_MS=%.0f LAPS=%.0f LEFT_TRIM=%.3f RIGHT_TRIM=%.3f AIM_LINE_PRED_X=%.2f AIM_LINE_PRED_Y=%.2f AIM_TURN_PREFEED_X=%.1f AIM_TURN_PREFEED_Y=%.1f AIM_TURN_FF_X_PER_DEG=%.3f AIM_TURN_FF_Y_PER_DEG=%.3f AIM_TURN_FF_GYRO_X=%.3f AIM_TURN_FF_GYRO_Y=%.3f AIM_TURN_FF_MAX_STEP=%.1f AIM_TURN_FF_SPEED_SPS=%.0f",
+                   "OK BASE=%.1f KP=%.1f KD=%.1f CENTER_BIAS=%.2f CORNER_ADVANCE_MS=%.0f CORNER_WAIT_ENABLE=%.0f CORNER_WAIT_MS=%.0f TURN_OUT=%.1f TURN_IN=%.1f TURN_ANGLE=%.1f TURN_RAMP=%.1f TURN_RATE_SCALE=%.2f TURN_RATE_KP=%.4f TURN_STOP_RATE=%.1f TURN_R0=%.0f TURN_R15=%.0f TURN_R30=%.0f TURN_R45=%.0f TURN_R60=%.0f TURN_R75=%.0f TURN_R90=%.0f RECOVER_MS=%.0f MAX_TURN_MS=%.0f LAPS=%.0f LEFT_TRIM=%.3f RIGHT_TRIM=%.3f AIM_LINE_PRED_X=%.2f AIM_LINE_PRED_Y=%.2f AIM_TURN_PREFEED_X=%.1f AIM_TURN_PREFEED_Y=%.1f AIM_TURN_FF_X_PER_DEG=%.3f AIM_TURN_FF_Y_PER_DEG=%.3f AIM_TURN_FF_GYRO_X=%.3f AIM_TURN_FF_GYRO_Y=%.3f AIM_TURN_FF_MAX_STEP=%.1f AIM_TURN_FF_SPEED_SPS=%.0f",
                    base,
                    kp,
                    kd,
                    center_bias,
                    corner_advance_ms,
+                   corner_wait_enable,
+                   corner_wait_ms,
                    turn_out,
                    turn_in,
                    turn_angle,
@@ -1112,6 +1132,73 @@ static void BT_SendParams(void)
                    aim_turn_ff_gyro_y,
                    aim_turn_ff_max_step,
                    aim_turn_ff_speed_sps);
+    BT_WriteLine(response);
+}
+
+static void BT_SendTurnRateParams(void)
+{
+    char response[192];
+    float turn_r0 = 0.0f;
+    float turn_r15 = 0.0f;
+    float turn_r30 = 0.0f;
+    float turn_r45 = 0.0f;
+    float turn_r60 = 0.0f;
+    float turn_r75 = 0.0f;
+    float turn_r90 = 0.0f;
+
+    (void)Turn_GetParam("TURN_R0", &turn_r0);
+    (void)Turn_GetParam("TURN_R15", &turn_r15);
+    (void)Turn_GetParam("TURN_R30", &turn_r30);
+    (void)Turn_GetParam("TURN_R45", &turn_r45);
+    (void)Turn_GetParam("TURN_R60", &turn_r60);
+    (void)Turn_GetParam("TURN_R75", &turn_r75);
+    (void)Turn_GetParam("TURN_R90", &turn_r90);
+
+    (void)snprintf(response,
+                   sizeof(response),
+                   "OK TURN_R90=%.2f TURN_R75=%.2f TURN_R60=%.2f TURN_R45=%.2f TURN_R30=%.2f TURN_R15=%.2f TURN_R0=%.2f",
+                   turn_r90,
+                   turn_r75,
+                   turn_r60,
+                   turn_r45,
+                   turn_r30,
+                   turn_r15,
+                   turn_r0);
+    BT_WriteLine(response);
+}
+
+static void BT_SendTurnRatePidParams(void)
+{
+    char response[320];
+    float turn_rate_enable = 0.0f;
+    float turn_rate_kp = 0.0f;
+    float turn_rate_ki = 0.0f;
+    float turn_rate_kd = 0.0f;
+    float turn_rate_min_scale = 0.0f;
+    float turn_rate_max_scale = 0.0f;
+    float turn_rate_i_limit = 0.0f;
+    float turn_rate_filter = 0.0f;
+
+    (void)Turn_GetParam("TURN_RATE_ENABLE", &turn_rate_enable);
+    (void)Turn_GetParam("TURN_RATE_KP", &turn_rate_kp);
+    (void)Turn_GetParam("TURN_RATE_KI", &turn_rate_ki);
+    (void)Turn_GetParam("TURN_RATE_KD", &turn_rate_kd);
+    (void)Turn_GetParam("TURN_RATE_MIN_SCALE", &turn_rate_min_scale);
+    (void)Turn_GetParam("TURN_RATE_MAX_SCALE", &turn_rate_max_scale);
+    (void)Turn_GetParam("TURN_RATE_I_LIMIT", &turn_rate_i_limit);
+    (void)Turn_GetParam("TURN_RATE_FILTER", &turn_rate_filter);
+
+    (void)snprintf(response,
+                   sizeof(response),
+                   "OK TURN_RATE_ENABLE=%.0f TURN_RATE_KP=%.4f TURN_RATE_KI=%.4f TURN_RATE_KD=%.4f TURN_RATE_MIN_SCALE=%.2f TURN_RATE_MAX_SCALE=%.2f TURN_RATE_I_LIMIT=%.0f TURN_RATE_FILTER=%.2f",
+                   turn_rate_enable,
+                   turn_rate_kp,
+                   turn_rate_ki,
+                   turn_rate_kd,
+                   turn_rate_min_scale,
+                   turn_rate_max_scale,
+                   turn_rate_i_limit,
+                   turn_rate_filter);
     BT_WriteLine(response);
 }
 

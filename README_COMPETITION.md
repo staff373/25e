@@ -15,7 +15,7 @@
   - `bsp_sensor`：五路灰度读取。
   - `bsp_jy61p`：JY61P 串口姿态解析。
   - `bsp_stepper`：TIM9/TIM12 双轴 STEP/DIR/EN 定步控制。
-  - `pid_core`：简单 PID 数学核，供 `app_track` 灰度 PID 巡线使用。
+  - `pid_core`：简单 PID 数学核，供 `app_track` 灰度 PID 巡线和 `app_turn` 角速度闭环使用。
   - `app_motion`：四轮 duty 直控。
   - `app_sensor`：灰度状态包装。
   - `app_imu`：JY61P yaw / gyro_z / online。
@@ -47,24 +47,24 @@
 | `bsp_sensor` | 五路灰度原始读取、状态压缩、误差估计 | `AppSensor_ReadNow` |
 | `bsp_jy61p` | JY61P 单字节接收和姿态解析 | `Imu_Init` / `Imu_Poll` |
 | `bsp_stepper` | TIM9/TIM12 双轴步进定步输出和计步 | `Gimbal_MoveRelativeSteps` |
-| `pid_core` | 简单 PID 数学内核 | `Track_Poll` |
+| `pid_core` | 简单 PID 数学内核 | `Track_Poll` / `Turn_Poll` |
 | `app_motion` | 四轮 duty 直控，附带编码器采样 | `Track_Poll` / `Turn_Poll` / `BT_Poll` |
 | `app_sensor` | 灰度状态包装，输出 raw / norm / corner 方向 | `Track_Poll` / `BT_Poll` |
 | `app_imu` | 输出 yaw / gyro_z / online | `Turn_Poll` / `Track_Start` / `BT_Poll` |
 | `app_vision` | USART2 接收 MaixCAM `$V` 坐标帧，输出 online / seq / valid / x / y / dx / dy / area / ok / bad；调试采图和逐帧流集中在 `app_vision_tools.c` | `BT_Poll` |
 | `app_gimbal` | 云台 X/Y 相对步数、软件零点、保持使能、像素到步数矩阵 | `app_aim` / `BT_Poll` |
 | `app_aim` | 基于视觉 `dx/dy` 的一次瞄准和连续跟踪骨架 | `BT_Poll` |
-| `app_turn` | 90 度直角弯动作执行 | `Track_Poll` / `BT_Poll` |
-| `app_track` | `IDLE/LINE_FOLLOW/CORNER_ADVANCE/TURNING/RECOVER_LINE/FINISHED/STOPPED` 循迹跑圈状态机 | `app_task` / `BT_Poll` |
+| `app_turn` | 90 度直角弯动作执行，含 yaw 进度角速度闭环限速 | `Track_Poll` / `BT_Poll` |
+| `app_track` | `IDLE/LINE_FOLLOW/CORNER_ADVANCE/CORNER_WAIT/TURNING/RECOVER_LINE/FINISHED/STOPPED` 循迹跑圈状态机 | `app_task` / `BT_Poll` |
 | `app_task` | 多题选择、总启动/停止、总完成/失败原因 | `main.c` / `BT_Poll` |
 | `app_bt` | UART5 收发和 UART 回调分发；命令解析在 `app_bt_commands.c` | `main.c` |
 
 ### 关键调用链
 
 1. 自动比赛链：
-   `AppSensor_ReadNow -> Track_Poll -> 灰度 PID + CENTER_BIAS 巡线 / 灰度角点触发 CORNER_ADVANCE -> Turn_Start -> Motion_SetDuty4`
+   `AppSensor_ReadNow -> Track_Poll -> 灰度 PID + CENTER_BIAS 巡线 / 灰度角点触发 CORNER_ADVANCE -> 可选 CORNER_WAIT -> Turn_Start -> Motion_SetDuty4`
 2. 直角弯链：
-   `右角点首帧 -> BASE/BASE 前进 CORNER_ADVANCE_MS -> Turn_Start(TURN_DIR_RIGHT) -> 剩余角度查角速度曲线 + duty 斜坡 -> SETTLE -> RECOVER_LINE`
+   `右角点首帧 -> BASE/BASE 前进 CORNER_ADVANCE_MS -> 可选停车等待 CORNER_WAIT_MS -> Turn_Start(TURN_DIR_RIGHT) -> 剩余角度查角速度曲线 + 角速度闭环 + duty 斜坡 -> SETTLE -> RECOVER_LINE`
 3. 蓝牙调车链：
    `UART5 DMA 空闲接收 -> BT_Poll -> 命令解析 -> Track/Turn/Motion/Vision 参数或动作`
 4. 多题入口链：
@@ -125,6 +125,8 @@
 | `TRACK START` | 兼容入口，等价于选择第一问并启动 |
 | `TRACK STOP` | 兼容入口，等价于停止当前任务 |
 | `GET` | 查询全部白名单参数 |
+| `GET1` | 查询 `TURN_R0~TURN_R90` 角速度曲线 |
+| `GET2` | 查询转弯角速度闭环参数 |
 | `SET <NAME> <VALUE>` | 修改白名单参数 |
 
 ## 白名单参数
@@ -134,8 +136,10 @@
 | `BASE` | 循迹基础 duty | `0 ~ 100` | 大了平时跑更快，小了更稳 |
 | `KP` | 灰度 PID 比例强度 | `0 ~ float 最大值` | 大了偏线修正更猛，太大容易左右抖 |
 | `KD` | 灰度 PID 微分阻尼强度 | `0 ~ float 最大值` | 大了更压摆动，太大转向会发钝 |
-| `CENTER_BIAS` / `BIAS` | 居中态固定纠偏 duty | `-100 ~ 100` | 默认 0；车在 `00100` 居中态仍外偏时小幅调整 |
-| `CORNER_ADVANCE_MS` | 识别右角点后继续直行时间 | `0 ~ uint32 最大毫秒值` | 默认 220；大了更晚开始转，小了更早开始转 |
+| `CENTER_BIAS` / `BIAS` | 居中态固定纠偏 duty | `-100 ~ 100` | NORMAL 默认 `-0.8`，ADV 默认 `1.3`；车在 `00100` 居中态仍外偏时小幅调整 |
+| `CORNER_ADVANCE_MS` | 识别右角点后继续直行时间 | `0 ~ uint32 最大毫秒值` | NORMAL 默认 `20`，ADV 默认 `50`；大了更晚开始转，小了更早开始转 |
+| `CORNER_WAIT_ENABLE` | 角点前进后是否停车等待再转 | `0 / 1` | 默认关闭；打开后进入 `CORNER_WAIT` 并原地停等 |
+| `CORNER_WAIT_MS` | `CORNER_WAIT` 停车等待时间 | `0 ~ uint32 最大毫秒值` | 默认 `0`；用于需要角点后停稳再转的现场方案 |
 | `TURN_OUT` | 直角弯外侧轮 duty | `0 ~ 100` | 大了转弯更快 |
 | `TURN_IN` | 直角弯内侧轮反转 duty | `-100 ~ 0` | 越负越利索，越像原地转 |
 | `TURN_ANGLE` | yaw 停止角度 | `45 ~ 180` | 大了更容易转过头，小了更容易转不够 |
@@ -143,36 +147,42 @@
 | `MAX_TURN_MS` | 转弯超时保护 | `100 ~ uint32 最大毫秒值` | 大了更宽松，小了更早保护停机 |
 | `TURN_RAMP` | 转弯输出斜坡，每 10ms 最大 duty 改变量 | `0.1 ~ 100` | 小了更柔和但转弯响应慢，先用 `2~5` |
 | `TURN_RATE_SCALE` | 15 度角速度限制曲线整体倍率 | `0.20 ~ 3.00` | 小了更稳，太小可能转不够；大了更快 |
-| `TURN_RATE_KP` | 超过角速度限制后的 duty 收缩强度 | `0 ~ 0.10` | 大了更压转弯抖动，太大可能动力不足 |
+| `TURN_RATE_KP` | 角速度闭环比例增益 | `0 ~ 0.10` | 默认 `0.0100`；配合 `TURN_RATE_ENABLE` 控制输出倍率 |
+| `TURN_RATE_ENABLE` | 是否启用角速度闭环倍率控制 | `0 / 1` | 默认 `1`；关闭后退回超速收缩逻辑 |
+| `TURN_RATE_KI/KD` | 角速度闭环积分/微分增益 | `0 ~ 0.10` | 默认 `0/0`，当前主要使用比例控制 |
+| `TURN_RATE_MIN_SCALE/MAX_SCALE` | 闭环输出倍率限幅 | `0 ~ 3.00` | 默认 `0.75/1.15`，限制转弯输出被放大或压低的范围 |
+| `TURN_RATE_I_LIMIT` | 角速度闭环积分限幅 | `0 ~ 100000` | 默认 `600` |
+| `TURN_RATE_FILTER` | yaw 进度推算角速度的一阶滤波系数 | `0.05 ~ 1.0` | 默认 `0.30` |
 | `TURN_STOP_RATE` | `SETTLE` 阶段放行的 gyro_z 阈值 | `1 ~ 720 deg/s` | 小了等车身更稳，太小会多等到超时兜底 |
 | `TURN_R0/R15/.../R90` | 剩余角度为 0/15/.../90 度时的最大 gyro_z | `1 ~ 720 deg/s` | 每 15 度一个标定点，中间线性插值 |
 | `LAPS` / `N` | 目标圈数 | `1 ~ 5` | 达到目标圈数后自动停车 |
 | `AIM_LINE_PRED_X/Y` | ADV 直线段视觉速度预测系数 | `-3 ~ 3` | 默认 `1.0/0.15`，只补动态滞后；静态晃动时先调小 |
-| `AIM_TURN_PREFEED_X/Y` | 角点后转弯前的云台预置步数 | `-1000 ~ 1000` | 默认 `220/0`，当前会受 `AIM_TURN_FF_MAX_STEP` 单次限幅保护；方向错就改符号 |
-| `AIM_TURN_FF_X/Y_PER_DEG` | 转弯中按 yaw 进度叠加的云台步数/度 | `-20 ~ 20` | 默认 `5.5/0`，90 度右转约补 500 步量级；目标继续被甩就加大，过冲就减小 |
-| `AIM_TURN_FF_GYRO_X/Y` | 转弯中按 gyro_z 和时间叠加的云台步数前馈 | `-20 ~ 20` | 默认 `0.35/0`，用于补角速度快时的短时滞后 |
-| `AIM_TURN_FF_MAX_STEP` | 单次转弯前馈步数限幅 | `0 ~ 1000` | 默认 `140`，保护云台单次动作幅度；调预置大于该值时也要同步增大它 |
-| `AIM_TURN_FF_SPEED_SPS` | 转弯前馈步进速度 | `1 ~ 4000 sps` | 默认 `2200`，太低会来不及补，太高可能丢步或抖 |
+| `AIM_TURN_PREFEED_X/Y` | 角点后转弯前的云台预置步数 | `-1000 ~ 1000` | 默认 `320/0`，当前会受 `AIM_TURN_FF_MAX_STEP` 单次限幅保护；方向错就改符号 |
+| `AIM_TURN_FF_X/Y_PER_DEG` | 转弯中按 yaw 进度叠加的云台步数/度 | `-20 ~ 20` | 默认 `7.5/0`，90 度右转约补 675 步量级；目标继续被甩就加大，过冲就减小 |
+| `AIM_TURN_FF_GYRO_X/Y` | 转弯中按 gyro_z 和时间叠加的云台步数前馈 | `-20 ~ 20` | 默认 `0.40/0`，用于补角速度快时的短时滞后 |
+| `AIM_TURN_FF_MAX_STEP` | 单次转弯前馈步数限幅 | `0 ~ 1000` | 默认 `300`，保护云台单次动作幅度；调预置大于该值时也要同步增大它 |
+| `AIM_TURN_FF_SPEED_SPS` | 转弯前馈步进速度 | `1 ~ 4000 sps` | 默认 `4000`，太低会来不及补，太高可能丢步或抖 |
 
 参数只在运行期通过蓝牙 `SET` 生效，不做 Flash 保存。
 
 ADV 动态瞄准调参顺序：
 
 1. 先看 `AIM?` 的 `dx/dy/ff_step/cmd_dx/cmd_dy/trk`。`trk=TURN_PREFEED/TURN_FEED` 时 `ff_step` 和 `cmd_dx/cmd_dy` 表示云台步数，不再是伪像素。右转时若 `ff_step` 出来后 `dx` 绝对值继续变大，先把 `AIM_TURN_PREFEED_X`、`AIM_TURN_FF_X_PER_DEG`、`AIM_TURN_FF_GYRO_X` 整体改成相反符号。
-2. 若一进弯就丢目标，先调 `AIM_TURN_PREFEED_X`，例如 `SET AIM_TURN_PREFEED_X 260`；若 `AIM? ff_step` 仍卡在 `140`，同步调 `SET AIM_TURN_FF_MAX_STEP 180`。
-3. 若转弯中段慢慢甩开，调 `AIM_TURN_FF_X_PER_DEG`，例如 `5.5 -> 6.5`；若出弯后反向过冲，降到 `4.0~5.0`。
-4. 若只有转弯最快那一下跟不上，调 `AIM_TURN_FF_GYRO_X`，例如 `0.35 -> 0.45`；若画面抖或来回补，降到 `0.20` 或关掉。
+2. 若一进弯就丢目标，先调 `AIM_TURN_PREFEED_X`，例如 `SET AIM_TURN_PREFEED_X 360`；若 `AIM? ff_step` 仍卡在 `300`，同步调 `SET AIM_TURN_FF_MAX_STEP 360`。
+3. 若转弯中段慢慢甩开，调 `AIM_TURN_FF_X_PER_DEG`，例如 `7.5 -> 8.5`；若出弯后反向过冲，降到 `5.5~6.5`。
+4. 若只有转弯最快那一下跟不上，调 `AIM_TURN_FF_GYRO_X`，例如 `0.40 -> 0.50`；若画面抖或来回补，降到 `0.20` 或关掉。
 5. 直线段只调 `AIM_LINE_PRED_X/Y`。直线滞后就小幅增加，目标附近来回晃就减小；不要靠增大全局 `GIMBAL CAL` 矩阵解决动态问题。
 
 ## 比赛状态机
 
-`IDLE -> LINE_FOLLOW -> CORNER_ADVANCE -> TURNING -> RECOVER_LINE -> LINE_FOLLOW`
+`IDLE -> LINE_FOLLOW -> CORNER_ADVANCE -> [CORNER_WAIT] -> TURNING -> RECOVER_LINE -> LINE_FOLLOW`
 
 达到目标圈数时进入 `FINISHED` 并停车；命令停止或保护停机进入 `STOPPED`。
 
 - `LINE_FOLLOW`：灰度误差进 `pid_core`，再叠加 `CENTER_BIAS`，输出左右轮 duty；JY61P 不参与巡线。
-- `CORNER_ADVANCE`：当前只接受右角点 `00111/01111`；触发后不停车，按 `BASE/BASE` 前进 `CORNER_ADVANCE_MS`，再调用 `Turn_Start(TURN_DIR_RIGHT)`。
-- `TURNING`：外侧前进、内侧反转；`app_turn` 按剩余角度查 `TURN_R0~TURN_R90` 角速度限制并线性插值，超速时用 `TURN_RATE_KP` 收缩输出，再用 `TURN_RAMP` 做 duty 斜坡；接近目标角后进入 `SETTLE` 把输出降到 0，最后交给 `RECOVER_LINE`。
+- `CORNER_ADVANCE`：当前只接受右角点 `00111/01111`；触发后不停车，按 `BASE/BASE` 前进 `CORNER_ADVANCE_MS`，再进入可选 `CORNER_WAIT` 或直接调用 `Turn_Start(TURN_DIR_RIGHT)`。
+- `CORNER_WAIT`：`CORNER_WAIT_ENABLE=1` 时原地停车等待 `CORNER_WAIT_MS`，到时再启动右转；默认关闭。
+- `TURNING`：外侧前进、内侧反转；`app_turn` 按剩余角度查 `TURN_R0~TURN_R90` 角速度限制并线性插值，用 yaw 进度计算 `rate_meas`，启用 `TURN_RATE_ENABLE` 后通过 PID 输出倍率控制 `scale`，再用 `TURN_RAMP` 做 duty 斜坡；接近目标角后进入 `SETTLE` 把输出降到 0，最后交给 `RECOVER_LINE`。
 - `RECOVER_LINE`：转完后按 `BASE` 直行 `RECOVER_MS`，再恢复循迹。
 - `FINISHED`：已完成 `LAPS` 圈，电机保持停止，保留圈数/角点/耗时状态。
 - `STOPPED`：命令停止或保护停机。
@@ -207,8 +217,8 @@ build/Debug/hal3_0.elf
 1. 先用 `PING`、`SENSOR?`、`IMU?`、`VISION?` 确认三路串口状态。
 2. 用 `MOTOR` 单独确认四轮正反和左右对应关系。
 3. 用 `TASK?` 确认顶层任务处于 `SELECTED` / `Q1_TRACK`，或用 `TASK 2`/`TASK 3` 选择静态瞄准。
-4. 用 `TURN L` / `TURN R` 单独把 `TURN_OUT`、`TURN_IN`、`TURN_ANGLE`、`TURN_RAMP`、`TURN_RATE_SCALE`、`TURN_RATE_KP`、`MAX_TURN_MS` 调稳；用 `TURN?` 看 `remain/rate_lim/scale/out/in`。
-5. 再开 `TASK START` 或兼容 `TRACK START`，先调 `BASE`、`KP`、`KD`、`CENTER_BIAS`、`LEFT_TRIM`、`RIGHT_TRIM`、`CORNER_ADVANCE_MS`、`RECOVER_MS`；直线仍抖时看 `TRACK?` 里的 `raw/norm/corner/line/corr`。
+4. 用 `TURN L` / `TURN R` 单独把 `TURN_OUT`、`TURN_IN`、`TURN_ANGLE`、`TURN_RAMP`、`TURN_RATE_SCALE`、`TURN_RATE_KP`、`TURN_RATE_MIN_SCALE`、`TURN_RATE_MAX_SCALE`、`MAX_TURN_MS` 调稳；用 `TURN?` 看 `remain/rate_lim/rate_meas/rate_pid/scale/out/in`。
+5. 再开 `TASK START` 或兼容 `TRACK START`，先调 `BASE`、`KP`、`KD`、`CENTER_BIAS`、`LEFT_TRIM`、`RIGHT_TRIM`、`CORNER_ADVANCE_MS`、`CORNER_WAIT_ENABLE/MS`、`RECOVER_MS`；直线仍抖时看 `TRACK?` 里的 `raw/norm/corner/line/corr`。
 6. 现场优先保证直角弯成功率，再压缩速度。
 7. 云台未确认机械限位前，只用 `GIMBAL MOVE X 20 200`、`GIMBAL MOVE Y 20 200` 这类低速小步数烟测。
 8. 静态瞄准上电默认已加载半增益矩阵，可先用 `GIMBAL CAL?` 确认 `valid=1`，再用 `TASK 2` + `TASK START` 验证 `AIM` 进入 `LOCKED` 且光斑接近靶心；当前 `LOCKED` 阈值为 `2px`。
