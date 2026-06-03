@@ -11,7 +11,7 @@
 #define APP_VISION_CAPTURE_ACK_TIMEOUT_MS (2000U)
 #define APP_VISION_CAPTURE_NOTICE_SIZE    (128U)
 #define APP_VISION_CAPTURE_TOKEN_SIZE     (32U)
-#define APP_VISION_STREAM_LINE_SIZE       (192U)
+#define APP_VISION_STREAM_LINE_SIZE       (224U)
 
 #if APP_VISION_ENABLE_CAPTURE
 static Vision_CaptureState_t g_capture_state = VISION_CAPTURE_STATE_IDLE;
@@ -732,14 +732,18 @@ static void Vision_StreamOnFrame(const Vision_Target_t *target, const char *raw_
 
     (void)snprintf(g_stream_line,
                    sizeof(g_stream_line),
-                   "OK VRAW dt=%lu hz=%lu.%lu seq=%u valid=%u x=%d y=%d dx=%d dy=%d area=%u drop=%lu line=%s",
+                   "OK VRAW dt=%lu hz=%lu.%lu seq=%u pair=%u tv=%u target=%d,%d lv=%u laser=%d,%d dx=%d dy=%d area=%u drop=%lu line=%s",
                    (unsigned long)g_stream_last_dt_ms,
                    (unsigned long)(g_stream_last_hz_x10 / 10U),
                    (unsigned long)(g_stream_last_hz_x10 % 10U),
                    (unsigned int)target->seq,
                    (unsigned int)target->valid,
+                   (unsigned int)target->target_valid,
                    (int)target->x,
                    (int)target->y,
+                   (unsigned int)target->laser_valid,
+                   (int)target->laser_x,
+                   (int)target->laser_y,
                    (int)target->dx,
                    (int)target->dy,
                    (unsigned int)target->area,

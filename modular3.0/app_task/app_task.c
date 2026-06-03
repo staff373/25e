@@ -16,7 +16,6 @@ static Task_Mode_t g_task_mode = TASK_MODE_NONE;
 static Task_State_t g_task_state = TASK_STATE_IDLE;
 static Task_StopReason_t g_task_stop_reason = TASK_STOP_REASON_NONE;
 static uint8_t g_task_initialized = 0U;
-static uint32_t g_task_state_enter_ms = 0U;
 static uint32_t g_task_start_ms = 0U;
 static uint32_t g_task_stop_ms = 0U;
 
@@ -30,9 +29,9 @@ void Task_Init(void)
     g_task_mode = TASK_MODE_Q1_TRACK;
     g_task_state = TASK_STATE_SELECTED;
     g_task_stop_reason = TASK_STOP_REASON_NONE;
-    g_task_state_enter_ms = HAL_GetTick();
     g_task_start_ms = 0U;
     g_task_stop_ms = 0U;
+    Track_SetAdvTurnEnabled(0U);
     g_task_initialized = 1U;
 }
 
@@ -180,13 +179,30 @@ uint8_t Task_Select(Task_Mode_t mode)
     g_task_stop_ms = 0U;
     if (mode == TASK_MODE_Q1_TRACK)
     {
+        Aim_Stop();
+        Track_SetAdvTurnEnabled(0U);
         (void)Track_ApplyPreset(TRACK_PRESET_NORMAL);
+    }
+    else if ((mode == TASK_MODE_Q2_AIM_STATIC) ||
+             (mode == TASK_MODE_Q3_AIM_X_REV_SCAN))
+    {
+        Track_SetAdvTurnEnabled(0U);
+        (void)Aim_StartPretrack();
     }
     else if ((mode == TASK_MODE_ADV1_AIM_TRACK) ||
              (mode == TASK_MODE_ADV_TRACK_TEST))
     {
+        Track_SetAdvTurnEnabled(1U);
         (void)Track_ApplyPreset(TRACK_PRESET_ADV);
         (void)Track_SetTargetLaps(1U);
+        if (mode == TASK_MODE_ADV1_AIM_TRACK)
+        {
+            (void)Aim_StartPretrack();
+        }
+        else
+        {
+            Aim_Stop();
+        }
     }
     Task_EnterState(TASK_STATE_SELECTED);
     return 1U;
@@ -235,6 +251,7 @@ uint8_t Task_Start(void)
 
     if (g_task_mode == TASK_MODE_Q1_TRACK)
     {
+        Track_SetAdvTurnEnabled(0U);
         (void)Track_ApplyPreset(TRACK_PRESET_NORMAL);
         if (Track_Start() != 0U)
         {
@@ -260,6 +277,7 @@ uint8_t Task_Start(void)
     }
     else if (g_task_mode == TASK_MODE_ADV1_AIM_TRACK)
     {
+        Track_SetAdvTurnEnabled(1U);
         (void)Track_ApplyPreset(TRACK_PRESET_ADV);
         (void)Track_SetTargetLaps(1U);
         if ((Track_Start() != 0U) && (Aim_StartTrack() != 0U))
@@ -271,6 +289,7 @@ uint8_t Task_Start(void)
     else if (g_task_mode == TASK_MODE_ADV_TRACK_TEST)
     {
         Aim_Stop();
+        Track_SetAdvTurnEnabled(1U);
         (void)Track_ApplyPreset(TRACK_PRESET_ADV);
         (void)Track_SetTargetLaps(1U);
         if (Track_Start() != 0U)
@@ -424,25 +443,22 @@ void Task_FormatStatus(char *buffer, size_t buffer_size, const char *prefix)
 
     (void)snprintf(buffer,
                    buffer_size,
-                   "%s TASK state=%s mode=%s elapsed=%lu state_ms=%lu stop=%s track=%s track_stop=%s laps=%u/%u corners=%u aim=%s",
+                   "%s TASK state=%s mode=%s elapsed=%lu stop=%s track=%s aim=%s laps=%u/%u corners=%u",
                    prefix,
                    Task_GetStateName(),
                    Task_GetModeName(),
                    (unsigned long)Task_GetElapsedMs(),
-                   (unsigned long)(HAL_GetTick() - g_task_state_enter_ms),
                    Task_GetStopReasonName(),
                    Track_GetStateName(),
-                   Track_GetStopReasonName(),
+                   Aim_GetStateName(),
                    (unsigned int)Track_GetLapsDone(),
                    (unsigned int)Track_GetTargetLaps(),
-                   (unsigned int)Track_GetCornerCount(),
-                   Aim_GetStateName());
+                   (unsigned int)Track_GetCornerCount());
 }
 
 static void Task_EnterState(Task_State_t next)
 {
     g_task_state = next;
-    g_task_state_enter_ms = HAL_GetTick();
 }
 
 static void Task_StopChildren(void)

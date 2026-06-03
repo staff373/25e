@@ -11,8 +11,8 @@
 #define GIMBAL_MAX_RELATIVE_STEPS       (2000L)
 #define GIMBAL_DEFAULT_CAL_A            (-1.07f)
 #define GIMBAL_DEFAULT_CAL_B            (-0.05f)
-#define GIMBAL_DEFAULT_CAL_C            (0.04f)
-#define GIMBAL_DEFAULT_CAL_D            (0.91f)
+#define GIMBAL_DEFAULT_CAL_C            (-0.04f)
+#define GIMBAL_DEFAULT_CAL_D            (-0.91f)
 
 typedef enum
 {
@@ -127,6 +127,11 @@ uint8_t Gimbal_MoveRelativeSteps(int32_t x_steps, int32_t y_steps, float speed_s
 
 uint8_t Gimbal_MoveByPixelError(int16_t dx, int16_t dy)
 {
+    return Gimbal_MoveByPixelErrorAtSpeed(dx, dy, GIMBAL_DEFAULT_SPEED_SPS);
+}
+
+uint8_t Gimbal_MoveByPixelErrorAtSpeed(int16_t dx, int16_t dy, float speed_sps)
+{
     float x_float;
     float y_float;
     int32_t x_steps;
@@ -143,7 +148,7 @@ uint8_t Gimbal_MoveByPixelError(int16_t dx, int16_t dy)
     x_steps = Gimbal_ClampSteps(Gimbal_RoundToSteps(x_float));
     y_steps = Gimbal_ClampSteps(Gimbal_RoundToSteps(y_float));
 
-    return Gimbal_MoveRelativeSteps(x_steps, y_steps, GIMBAL_DEFAULT_SPEED_SPS);
+    return Gimbal_MoveRelativeSteps(x_steps, y_steps, speed_sps);
 }
 
 void Gimbal_Zero(void)

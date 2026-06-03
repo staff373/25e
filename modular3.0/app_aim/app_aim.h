@@ -13,6 +13,7 @@ extern "C" {
 typedef enum
 {
     AIM_STATE_IDLE = 0,
+    AIM_STATE_PRETRACK,
     AIM_STATE_ONCE,
     AIM_STATE_TRACKING,
     AIM_STATE_LOCK_VERIFY,
@@ -27,6 +28,7 @@ typedef enum
 
 void Aim_Init(void);
 void Aim_Poll(void);
+uint8_t Aim_StartPretrack(void);
 uint8_t Aim_StartOnce(uint32_t timeout_ms);
 uint8_t Aim_StartTrack(void);
 uint8_t Aim_StartQuestion3(uint32_t timeout_ms);

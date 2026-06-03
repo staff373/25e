@@ -1,0 +1,27 @@
+id: aa
+name: Vision Track MaixCAM2
+name[zh]: 视觉跟踪 MaixCAM2
+version: 1.0.7
+author: local
+desc: MaixCAM2 ROI refine UART2 runtime for STM32F407.
+desc[zh]: 面向 STM32F407 的 MaixCAM2 ROI 精定位 UART2 运行程序。
+files:
+  - app_config.py
+  - app.png
+  - app.yaml
+  - capture_uart.py
+  - dataset_capture.py
+  - interval_capture.py
+  - main.py
+  - README.md
+  - red_circle_new_640_maixcam2_npu.axmodel
+  - red_circle_new_640_maixcam2_vnpu.axmodel
+  - red_circle_new_640_maixcam2.labels.txt
+  - roi_probe.py
+  - stm32_uart_smoke.py
+  - target_vision_uart.py
+  - target_yolo_uart.py
+  - target_yolo.mud
+  - uart_link.py
+  - vision_common.py
+icon: app.png

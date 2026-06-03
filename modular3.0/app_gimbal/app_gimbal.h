@@ -21,6 +21,7 @@ void Gimbal_Poll(void);
 
 uint8_t Gimbal_MoveRelativeSteps(int32_t x_steps, int32_t y_steps, float speed_sps);
 uint8_t Gimbal_MoveByPixelError(int16_t dx, int16_t dy);
+uint8_t Gimbal_MoveByPixelErrorAtSpeed(int16_t dx, int16_t dy, float speed_sps);
 void Gimbal_Zero(void);
 void Gimbal_Stop(void);
 void Gimbal_EStop(void);

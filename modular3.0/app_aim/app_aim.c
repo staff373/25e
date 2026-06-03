@@ -8,7 +8,15 @@
 #include <string.h>
 
 #define AIM_DEFAULT_ONCE_TIMEOUT_MS          (2000U)
-#define AIM_TRACK_INTERVAL_MS                (50U)
+#define AIM_TRACK_INTERVAL_MS_DEFAULT        (25U)
+#define AIM_TRACK_INTERVAL_MS_MIN            (10U)
+#define AIM_TRACK_INTERVAL_MS_MAX            (200U)
+#define AIM_TURN_INTERVAL_MS_DEFAULT         (15U)
+#define AIM_TURN_INTERVAL_MS_MIN             (5U)
+#define AIM_TURN_INTERVAL_MS_MAX             (200U)
+#define AIM_TRACK_SPEED_SPS_DEFAULT          (3500.0f)
+#define AIM_TRACK_GAIN_SCALE_DEFAULT         (1.60f)
+#define AIM_TRACK_GAIN_SCALE_MAX             (3.00f)
 #define AIM_FILTER_WINDOW                    (3U)
 #define AIM_TARGET_MAX_AGE_MS                (120U)
 #define AIM_LOCK_TOLERANCE_PX                (2)
@@ -26,17 +34,15 @@
 #define AIM_Q3_STABLE_CONFIRM_TIMEOUT_MS     (300U)
 #define AIM_Q3_CONFIRM_MISS_LIMIT            (3U)
 /* ADV 直线弱预测：只在收到 TRACK_STATE_LINE_FOLLOW hint 时启用，不影响 TASK 2/3 静态瞄准。 */
-#define AIM_ADV_LINE_PRED_X_DEFAULT          (1.0f) /* X 方向按最近 dx 变化提前追一点；直线来回晃时先降到 0.15~0.25 */
-#define AIM_ADV_LINE_PRED_Y_DEFAULT          (0.15f) /* Y 方向先弱一些；若上下明显滞后再小步加，静态晃动则减小 */
+#define AIM_ADV_LINE_PRED_X_DEFAULT          (1.8f) /* X 方向按最近 dx 变化提前追一点；直线来回晃时先降到 0.15~0.25 */
+#define AIM_ADV_LINE_PRED_Y_DEFAULT          (0.30f) /* Y 方向先弱一些；若上下明显滞后再小步加，静态晃动则减小 */
 
-/* ADV 右转前馈使用“步数”而不是像素，目标是车身右转时云台真实补回一段 yaw。 */
-#define AIM_ADV_TURN_PREFEED_X_DEFAULT       (320.0f) /* CORNER_ADVANCE 阶段先打一段 X 步数；目标刚进弯就丢时优先调它 */
-#define AIM_ADV_TURN_PREFEED_Y_DEFAULT       (0.0f)   /* 暂不默认补 Y；若转弯时目标主要上下甩，再按 AIM? dy 方向小步调 */
-#define AIM_ADV_TURN_FF_X_PER_DEG_DEFAULT    (7.5f)   /* TURNING 中每转 1 度补多少 X 步；2400 步/圈时 90 度约 600 步 */
+/* ADV 转弯前馈只在 TRACK_STATE_TURNING 中按真实 yaw/gyro 连续小步补偿。 */
+#define AIM_ADV_TURN_FF_X_PER_DEG_DEFAULT    (10.0f)  /* TURNING 中每转 1 度补多少 X 步；转弯跟不上时优先调它 */
 #define AIM_ADV_TURN_FF_Y_PER_DEG_DEFAULT    (0.0f)   /* TURNING 中每转 1 度补多少 Y 步，默认关闭，确认 Y 方向后再开 */
-#define AIM_ADV_TURN_FF_GYRO_X_DEFAULT       (0.40f)  /* 角速度补偿：gyro_z * dt * 该系数 = 额外 X 步 */
+#define AIM_ADV_TURN_FF_GYRO_X_DEFAULT       (0.70f)  /* 角速度补偿：gyro_z * dt * 该系数 = 额外 X 步 */
 #define AIM_ADV_TURN_FF_GYRO_Y_DEFAULT       (0.0f)   /* 角速度型 Y 步数前馈，默认关闭 */
-#define AIM_ADV_TURN_FF_MAX_STEP_DEFAULT     (300.0f) /* 单次前馈步数限幅；方向未确认前不要放太大 */
+#define AIM_ADV_TURN_FF_MAX_STEP_DEFAULT     (600.0f) /* 单次前馈步数限幅；方向未确认前不要放太大 */
 #define AIM_ADV_TURN_FF_SPEED_SPS_DEFAULT    (4000.0f) /* 转弯前馈步进速度；太低来不及补，太高可能丢步或抖 */
 #define AIM_PARAM_PRED_LIMIT                 (3.0f)
 #define AIM_PARAM_FF_VALUE_LIMIT             (1000.0f)
@@ -65,7 +71,7 @@ typedef enum
     AIM_TRACK_PHASE_ACQUIRE,
     AIM_TRACK_PHASE_LINE_TRACK,
     AIM_TRACK_PHASE_LINE_PREDICT,
-    AIM_TRACK_PHASE_TURN_PREFEED,
+    AIM_TRACK_PHASE_TURN_WAIT_HOLD,
     AIM_TRACK_PHASE_TURN_FEED,
     AIM_TRACK_PHASE_RECOVER_AIM,
     AIM_TRACK_PHASE_HOLD,
@@ -95,10 +101,15 @@ static Aim_State_t g_aim_state = AIM_STATE_IDLE;
 static Aim_Error_t g_aim_last_error = AIM_ERR_NONE;
 static uint32_t g_aim_state_enter_ms = 0U;
 static uint32_t g_aim_last_step_ms = 0U;
+static uint32_t g_aim_track_interval_ms = AIM_TRACK_INTERVAL_MS_DEFAULT;
+static uint32_t g_aim_turn_interval_ms = AIM_TURN_INTERVAL_MS_DEFAULT;
+static float g_aim_track_speed_sps = AIM_TRACK_SPEED_SPS_DEFAULT;
+static float g_aim_track_gain_scale = AIM_TRACK_GAIN_SCALE_DEFAULT;
 static uint32_t g_aim_once_timeout_ms = AIM_DEFAULT_ONCE_TIMEOUT_MS;
 static uint32_t g_aim_once_start_ms = 0U;
 static uint8_t g_aim_has_last_seq = 0U;
 static uint16_t g_aim_last_seq = 0U;
+static uint32_t g_aim_start_frames_ok = 0U;
 static Aim_TargetSample_t g_aim_filter_samples[AIM_FILTER_WINDOW];
 static uint8_t g_aim_filter_count = 0U;
 static uint8_t g_aim_filter_next = 0U;
@@ -123,7 +134,7 @@ static Track_State_t g_aim_hint_track_state = TRACK_STATE_IDLE;
 static int8_t g_aim_hint_turn_dir = 0;
 static float g_aim_hint_turn_progress_deg = 0.0f;
 static float g_aim_hint_turn_gyro_z_dps = 0.0f;
-static uint8_t g_aim_turn_prefeed_done = 0U;
+static uint8_t g_aim_turn_wait_ready = 0U;
 static uint8_t g_aim_recover_filter_cleared = 0U;
 static float g_aim_turn_last_feed_progress_deg = 0.0f;
 static uint32_t g_aim_turn_last_feed_ms = 0U;
@@ -136,8 +147,6 @@ static int16_t g_aim_last_ff_dx = 0;
 static int16_t g_aim_last_ff_dy = 0;
 static float g_aim_line_pred_x = AIM_ADV_LINE_PRED_X_DEFAULT;
 static float g_aim_line_pred_y = AIM_ADV_LINE_PRED_Y_DEFAULT;
-static float g_aim_turn_prefeed_x = AIM_ADV_TURN_PREFEED_X_DEFAULT;
-static float g_aim_turn_prefeed_y = AIM_ADV_TURN_PREFEED_Y_DEFAULT;
 static float g_aim_turn_ff_x_per_deg = AIM_ADV_TURN_FF_X_PER_DEG_DEFAULT;
 static float g_aim_turn_ff_y_per_deg = AIM_ADV_TURN_FF_Y_PER_DEG_DEFAULT;
 static float g_aim_turn_ff_gyro_x = AIM_ADV_TURN_FF_GYRO_X_DEFAULT;
@@ -158,6 +167,7 @@ static uint8_t Aim_ErrorWithinTolerance(int16_t dx, int16_t dy, int16_t toleranc
 static uint8_t Aim_FilterReady(void);
 static void Aim_FilterClear(void);
 static void Aim_FilterResetSeq(void);
+static void Aim_MarkVisionStartBaseline(void);
 static void Aim_FilterPush(const Vision_Target_t *target);
 static void Aim_FilterRecompute(void);
 static uint8_t Aim_ReadVisionFrame(Vision_Target_t *target, uint8_t *has_target, uint8_t *new_frame);
@@ -168,7 +178,7 @@ static uint8_t Aim_MoveByPixelCommand(int16_t cmd_dx, int16_t cmd_dy);
 static uint8_t Aim_MoveByStepCommand(int16_t step_x, int16_t step_y);
 static uint8_t Aim_MoveByFilteredError(const Aim_FilteredTarget_t *target);
 static void Aim_BuildLinePredictedTarget(const Aim_FilteredTarget_t *source, Aim_FilteredTarget_t *target);
-static uint8_t Aim_HandleTurnPrefeed(uint32_t now_ms);
+static void Aim_HandleTurnWaitHold(uint8_t has_target);
 static uint8_t Aim_HandleTurnFeed(uint32_t now_ms, uint8_t has_target, uint8_t new_frame);
 static void Aim_BuildTurnFeedCommand(uint32_t now_ms, int16_t *ff_dx, int16_t *ff_dy);
 static void Aim_ResetDynamicTrack(void);
@@ -186,6 +196,7 @@ static uint8_t Aim_Q3TimedOut(void);
 static void Aim_Q3Reset(void);
 static void Aim_Q3RestartScan(void);
 static void Aim_RunOnce(void);
+static void Aim_RunPretrack(void);
 static void Aim_RunTrack(void);
 static void Aim_RunLockVerify(void);
 static void Aim_RunQuestion3ScanRev(void);
@@ -204,6 +215,7 @@ void Aim_Init(void)
     g_aim_once_timeout_ms = AIM_DEFAULT_ONCE_TIMEOUT_MS;
     g_aim_once_start_ms = 0U;
     g_aim_q3_timeout_ms = AIM_Q3_DEFAULT_TIMEOUT_MS;
+    g_aim_start_frames_ok = 0U;
     Aim_FilterClear();
     Aim_FilterResetSeq();
     Aim_ResetLockCounters();
@@ -217,6 +229,9 @@ void Aim_Poll(void)
 {
     switch (g_aim_state)
     {
+    case AIM_STATE_PRETRACK:
+        Aim_RunPretrack();
+        break;
     case AIM_STATE_ONCE:
         Aim_RunOnce();
         break;
@@ -249,6 +264,32 @@ void Aim_Poll(void)
     }
 }
 
+uint8_t Aim_StartPretrack(void)
+{
+    if (Gimbal_IsCalibrated() == 0U)
+    {
+        g_aim_last_error = AIM_ERR_CAL;
+        Aim_EnterState(AIM_STATE_ERROR);
+        return 0U;
+    }
+
+    Vision_SetEnabled(1U);
+    Aim_MarkVisionStartBaseline();
+    g_aim_last_error = AIM_ERR_NONE;
+    g_aim_last_step_ms = 0U;
+    g_aim_last_cmd_dx = 0;
+    g_aim_last_cmd_dy = 0;
+    Aim_FilterClear();
+    Aim_FilterResetSeq();
+    Aim_ResetLockCounters();
+    Aim_ResetDynamicTrack();
+    g_aim_track_miss_start_ms = 0U;
+    g_aim_track_move_count = 0U;
+    Aim_TrackEnterPhase(AIM_TRACK_PHASE_ACQUIRE);
+    Aim_EnterState(AIM_STATE_PRETRACK);
+    return 1U;
+}
+
 uint8_t Aim_StartOnce(uint32_t timeout_ms)
 {
     if (Gimbal_IsCalibrated() == 0U)
@@ -258,6 +299,8 @@ uint8_t Aim_StartOnce(uint32_t timeout_ms)
         return 0U;
     }
 
+    Vision_SetEnabled(1U);
+    Aim_MarkVisionStartBaseline();
     g_aim_once_timeout_ms = (timeout_ms == 0U) ? AIM_DEFAULT_ONCE_TIMEOUT_MS : timeout_ms;
     g_aim_once_start_ms = HAL_GetTick();
     g_aim_last_error = AIM_ERR_NONE;
@@ -265,6 +308,8 @@ uint8_t Aim_StartOnce(uint32_t timeout_ms)
     Aim_FilterClear();
     Aim_FilterResetSeq();
     Aim_ResetLockCounters();
+    Aim_ResetDynamicTrack();
+    Aim_TrackEnterPhase(AIM_TRACK_PHASE_IDLE);
     Aim_EnterState(AIM_STATE_ONCE);
     return 1U;
 }
@@ -278,6 +323,8 @@ uint8_t Aim_StartTrack(void)
         return 0U;
     }
 
+    Vision_SetEnabled(1U);
+    Aim_MarkVisionStartBaseline();
     g_aim_last_error = AIM_ERR_NONE;
     g_aim_last_step_ms = 0U;
     g_aim_last_cmd_dx = 0;
@@ -302,12 +349,16 @@ uint8_t Aim_StartQuestion3(uint32_t timeout_ms)
         return 0U;
     }
 
+    Vision_SetEnabled(1U);
+    Aim_MarkVisionStartBaseline();
     g_aim_q3_timeout_ms = (timeout_ms == 0U) ? AIM_Q3_DEFAULT_TIMEOUT_MS : timeout_ms;
     g_aim_last_error = AIM_ERR_NONE;
     g_aim_last_step_ms = 0U;
     Aim_FilterClear();
     Aim_FilterResetSeq();
     Aim_ResetLockCounters();
+    Aim_ResetDynamicTrack();
+    Aim_TrackEnterPhase(AIM_TRACK_PHASE_IDLE);
     Aim_Q3Reset();
     g_aim_q3_start_ms = HAL_GetTick();
     Aim_EnterState(AIM_STATE_Q3_SCAN_REV);
@@ -341,9 +392,9 @@ void Aim_UpdateTrackHint(Track_State_t track_state,
         return;
     }
 
-    if (track_state == TRACK_STATE_CORNER_ADVANCE)
+    if (track_state == TRACK_STATE_CORNER_BRAKE)
     {
-        g_aim_turn_prefeed_done = 0U;
+        g_aim_turn_wait_ready = 0U;
         g_aim_recover_filter_cleared = 0U;
     }
     else if (track_state == TRACK_STATE_CORNER_WAIT)
@@ -352,6 +403,7 @@ void Aim_UpdateTrackHint(Track_State_t track_state,
     }
     else if (track_state == TRACK_STATE_TURNING)
     {
+        g_aim_turn_wait_ready = 0U;
         g_aim_turn_last_feed_progress_deg = turn_progress_deg;
         g_aim_turn_last_feed_ms = HAL_GetTick();
         g_aim_recover_filter_cleared = 0U;
@@ -360,11 +412,11 @@ void Aim_UpdateTrackHint(Track_State_t track_state,
     {
         g_aim_last_ff_dx = 0;
         g_aim_last_ff_dy = 0;
-        g_aim_turn_prefeed_done = 0U;
+        g_aim_turn_wait_ready = 0U;
     }
     else if (track_state == TRACK_STATE_LINE_FOLLOW)
     {
-        g_aim_turn_prefeed_done = 0U;
+        g_aim_turn_wait_ready = 0U;
         g_aim_recover_filter_cleared = 0U;
         g_aim_turn_last_feed_progress_deg = 0.0f;
         g_aim_turn_last_feed_ms = 0U;
@@ -384,6 +436,8 @@ const char *Aim_GetStateName(void)
     {
     case AIM_STATE_IDLE:
         return "IDLE";
+    case AIM_STATE_PRETRACK:
+        return "PRETRACK";
     case AIM_STATE_ONCE:
         return "ONCE";
     case AIM_STATE_TRACKING:
@@ -428,15 +482,31 @@ uint8_t Aim_SetParam(const char *name, float value)
         return 1U;
     }
 
-    if (strcmp(name, "AIM_TURN_PREFEED_X") == 0)
+    if (strcmp(name, "AIM_TRACK_INTERVAL_MS") == 0)
     {
-        g_aim_turn_prefeed_x = Aim_ClampFloat(value, -AIM_PARAM_FF_VALUE_LIMIT, AIM_PARAM_FF_VALUE_LIMIT);
+        g_aim_track_interval_ms = (uint32_t)Aim_ClampFloat(value,
+                                                           (float)AIM_TRACK_INTERVAL_MS_MIN,
+                                                           (float)AIM_TRACK_INTERVAL_MS_MAX);
         return 1U;
     }
 
-    if (strcmp(name, "AIM_TURN_PREFEED_Y") == 0)
+    if (strcmp(name, "AIM_TURN_INTERVAL_MS") == 0)
     {
-        g_aim_turn_prefeed_y = Aim_ClampFloat(value, -AIM_PARAM_FF_VALUE_LIMIT, AIM_PARAM_FF_VALUE_LIMIT);
+        g_aim_turn_interval_ms = (uint32_t)Aim_ClampFloat(value,
+                                                          (float)AIM_TURN_INTERVAL_MS_MIN,
+                                                          (float)AIM_TURN_INTERVAL_MS_MAX);
+        return 1U;
+    }
+
+    if (strcmp(name, "AIM_TRACK_SPEED_SPS") == 0)
+    {
+        g_aim_track_speed_sps = Aim_ClampFloat(value, 1.0f, AIM_PARAM_FF_SPEED_MAX);
+        return 1U;
+    }
+
+    if (strcmp(name, "AIM_TRACK_GAIN_SCALE") == 0)
+    {
+        g_aim_track_gain_scale = Aim_ClampFloat(value, 0.0f, AIM_TRACK_GAIN_SCALE_MAX);
         return 1U;
     }
 
@@ -498,15 +568,27 @@ uint8_t Aim_GetParam(const char *name, float *value)
         return 1U;
     }
 
-    if (strcmp(name, "AIM_TURN_PREFEED_X") == 0)
+    if (strcmp(name, "AIM_TRACK_INTERVAL_MS") == 0)
     {
-        *value = g_aim_turn_prefeed_x;
+        *value = (float)g_aim_track_interval_ms;
         return 1U;
     }
 
-    if (strcmp(name, "AIM_TURN_PREFEED_Y") == 0)
+    if (strcmp(name, "AIM_TURN_INTERVAL_MS") == 0)
     {
-        *value = g_aim_turn_prefeed_y;
+        *value = (float)g_aim_turn_interval_ms;
+        return 1U;
+    }
+
+    if (strcmp(name, "AIM_TRACK_SPEED_SPS") == 0)
+    {
+        *value = g_aim_track_speed_sps;
+        return 1U;
+    }
+
+    if (strcmp(name, "AIM_TRACK_GAIN_SCALE") == 0)
+    {
+        *value = g_aim_track_gain_scale;
         return 1U;
     }
 
@@ -553,12 +635,6 @@ void Aim_FormatStatus(char *buffer, size_t buffer_size, const char *prefix)
 {
     Vision_Target_t target;
     uint8_t has_target;
-    uint8_t filter_ready;
-    uint8_t raw_ok;
-    uint8_t filter_ok;
-    uint8_t lock_ok;
-    uint32_t verify_ms;
-    uint32_t miss_ms;
 
     if ((buffer == (char *)0) || (buffer_size == 0U))
     {
@@ -573,66 +649,22 @@ void Aim_FormatStatus(char *buffer, size_t buffer_size, const char *prefix)
         target.age_ms = 0U;
     }
 
-    filter_ready = Aim_FilterReady();
-    raw_ok = (uint8_t)((has_target != 0U) &&
-                       (Aim_ErrorWithinTolerance(target.dx, target.dy, AIM_LOCK_TOLERANCE_PX) != 0U));
-    filter_ok = (uint8_t)((filter_ready != 0U) &&
-                          (Aim_ErrorWithinTolerance(g_aim_filtered_target.dx,
-                                                    g_aim_filtered_target.dy,
-                                                    AIM_LOCK_TOLERANCE_PX) != 0U));
-    lock_ok = (uint8_t)((raw_ok != 0U) && (filter_ok != 0U));
-    verify_ms = ((g_aim_state == AIM_STATE_LOCK_VERIFY) ||
-                 (g_aim_state == AIM_STATE_Q3_LOCK_VERIFY))
-                    ? Aim_StateElapsedMs()
-                    : 0U;
-    miss_ms = (g_aim_track_miss_start_ms == 0U)
-                  ? 0U
-                  : (uint32_t)(HAL_GetTick() - g_aim_track_miss_start_ms);
-
     (void)snprintf(buffer,
                    buffer_size,
-                   "%s AIM state=%s trk=%s err=%s elapsed=%lu target=%u dx=%d dy=%d f_valid=%u f_dx=%d f_dy=%d raw_ok=%u f_ok=%u lock_ok=%u fail=%u verify_ms=%lu miss_ms=%lu moves=%lu cmd_dx=%d cmd_dy=%d ff_step=%d,%d ff_sps=%.0f v=%d,%d hint=%d dir=%d prog=%.1f gyro=%.1f pred=%.2f,%.2f tol=%d exit_tol=%d gain=%.2f age=%lu q3_seen=%u q3_stable=%u q3_lock=%u q3_rev=%ld gimbal=%s cal=%u",
+                   "%s AIM state=%s trk=%s err=%s target=%u dx=%d dy=%d age=%lu ff=%d,%d prog=%.1f gyro=%.1f moves=%lu",
                    (prefix != (const char *)0) ? prefix : "OK",
                    Aim_GetStateName(),
                    Aim_GetTrackPhaseName(g_aim_track_phase),
                    Aim_GetErrorName(g_aim_last_error),
-                   (unsigned long)Aim_StateElapsedMs(),
                    (unsigned int)has_target,
                    (int)target.dx,
                    (int)target.dy,
-                   (unsigned int)filter_ready,
-                   filter_ready != 0U ? (int)g_aim_filtered_target.dx : 0,
-                   filter_ready != 0U ? (int)g_aim_filtered_target.dy : 0,
-                   (unsigned int)raw_ok,
-                   (unsigned int)filter_ok,
-                   (unsigned int)lock_ok,
-                   (unsigned int)g_aim_lock_exit_frames,
-                   (unsigned long)verify_ms,
-                   (unsigned long)miss_ms,
-                   (unsigned long)g_aim_track_move_count,
-                   (int)g_aim_last_cmd_dx,
-                   (int)g_aim_last_cmd_dy,
+                   (unsigned long)target.age_ms,
                    (int)g_aim_last_ff_dx,
                    (int)g_aim_last_ff_dy,
-                   (double)g_aim_turn_ff_speed_sps,
-                   (int)g_aim_velocity_dx,
-                   (int)g_aim_velocity_dy,
-                   (int)g_aim_hint_track_state,
-                   (int)g_aim_hint_turn_dir,
                    (double)g_aim_hint_turn_progress_deg,
                    (double)g_aim_hint_turn_gyro_z_dps,
-                   (double)g_aim_line_pred_x,
-                   (double)g_aim_line_pred_y,
-                   (int)AIM_LOCK_TOLERANCE_PX,
-                   (int)AIM_LOCK_EXIT_TOLERANCE_PX,
-                   (double)g_aim_last_gain,
-                   (unsigned long)target.age_ms,
-                   (unsigned int)g_aim_q3_seen_frames,
-                   (unsigned int)g_aim_q3_stable_frames,
-                   (unsigned int)g_aim_lock_frames,
-                   (long)AIM_Q3_SCAN_REV_STEPS,
-                   Gimbal_GetStateName(),
-                   (unsigned int)Gimbal_IsCalibrated());
+                   (unsigned long)g_aim_track_move_count);
 }
 
 static void Aim_EnterState(Aim_State_t next)
@@ -788,6 +820,14 @@ static void Aim_FilterResetSeq(void)
     g_aim_last_seq = 0U;
 }
 
+static void Aim_MarkVisionStartBaseline(void)
+{
+    Vision_Target_t target;
+
+    (void)Vision_GetTarget(&target);
+    g_aim_start_frames_ok = target.frames_ok;
+}
+
 static void Aim_FilterPush(const Vision_Target_t *target)
 {
     if (target == (const Vision_Target_t *)0)
@@ -873,6 +913,11 @@ static uint8_t Aim_ReadVisionFrame(Vision_Target_t *target, uint8_t *has_target,
         return 0U;
     }
 
+    if (target->frames_ok <= g_aim_start_frames_ok)
+    {
+        return 0U;
+    }
+
     if ((g_aim_has_last_seq == 0U) || (target->seq != g_aim_last_seq))
     {
         *new_frame = 1U;
@@ -925,6 +970,7 @@ static float Aim_SelectGain(int16_t dx, int16_t dy)
     int16_t abs_dx = Aim_AbsInt16(dx);
     int16_t abs_dy = Aim_AbsInt16(dy);
     int16_t max_abs = (abs_dx > abs_dy) ? abs_dx : abs_dy;
+    float base_gain;
 
     if (max_abs <= AIM_LOCK_TOLERANCE_PX)
     {
@@ -932,13 +978,18 @@ static float Aim_SelectGain(int16_t dx, int16_t dy)
     }
     if (max_abs > 40)
     {
-        return 0.70f;
+        base_gain = 0.70f;
     }
-    if (max_abs >= 12)
+    else if (max_abs >= 12)
     {
-        return 0.50f;
+        base_gain = 0.50f;
     }
-    return 0.30f;
+    else
+    {
+        base_gain = 0.30f;
+    }
+
+    return Aim_ClampFloat(base_gain * g_aim_track_gain_scale, 0.0f, AIM_TRACK_GAIN_SCALE_MAX);
 }
 
 static void Aim_BuildScaledCommand(const Aim_FilteredTarget_t *target, int16_t *cmd_dx, int16_t *cmd_dy)
@@ -986,7 +1037,7 @@ static uint8_t Aim_MoveByPixelCommand(int16_t cmd_dx, int16_t cmd_dy)
         return 1U;
     }
 
-    return Gimbal_MoveByPixelError(cmd_dx, cmd_dy);
+    return Gimbal_MoveByPixelErrorAtSpeed(cmd_dx, cmd_dy, g_aim_track_speed_sps);
 }
 
 static uint8_t Aim_MoveByStepCommand(int16_t step_x, int16_t step_y)
@@ -1030,42 +1081,30 @@ static void Aim_BuildLinePredictedTarget(const Aim_FilteredTarget_t *source, Aim
     target->dy = Aim_RoundClampInt16(predicted_dy);
 }
 
-static uint8_t Aim_HandleTurnPrefeed(uint32_t now_ms)
+static void Aim_HandleTurnWaitHold(uint8_t has_target)
 {
-    int8_t dir = (g_aim_hint_turn_dir == 0) ? 1 : g_aim_hint_turn_dir;
-    int16_t cmd_dx;
-    int16_t cmd_dy;
-
-    if (g_aim_turn_prefeed_done != 0U)
+    if (g_aim_turn_wait_ready == 0U)
     {
-        Aim_TrackEnterPhase(AIM_TRACK_PHASE_TURN_PREFEED);
-        return 1U;
+        Aim_FilterClear();
+        Aim_ResetLockCounters();
+        g_aim_has_last_raw_target = 0U;
+        g_aim_velocity_dx = 0;
+        g_aim_velocity_dy = 0;
+        g_aim_last_ff_dx = 0;
+        g_aim_last_ff_dy = 0;
+        g_aim_turn_wait_ready = 1U;
     }
 
-    cmd_dx = Aim_ClampCommandFloat((float)dir * g_aim_turn_prefeed_x);
-    cmd_dy = Aim_ClampCommandFloat((float)dir * g_aim_turn_prefeed_y);
-    g_aim_last_ff_dx = cmd_dx;
-    g_aim_last_ff_dy = cmd_dy;
-
-    if (Aim_MoveByStepCommand(cmd_dx, cmd_dy) == 0U)
+    if (has_target != 0U)
     {
-        g_aim_last_error = AIM_ERR_GIMBAL;
-        Aim_TrackEnterPhase(AIM_TRACK_PHASE_ERROR);
-        Aim_EnterState(AIM_STATE_ERROR);
-        return 0U;
+        g_aim_track_miss_start_ms = 0U;
+        g_aim_last_error = AIM_ERR_NONE;
     }
-
-    if ((cmd_dx != 0) || (cmd_dy != 0))
+    else
     {
-        g_aim_track_move_count++;
-        g_aim_last_step_ms = now_ms;
+        g_aim_last_error = AIM_ERR_NO_TARGET;
     }
-
-    g_aim_turn_prefeed_done = 1U;
-    Aim_FilterClear();
-    Aim_ResetLockCounters();
-    Aim_TrackEnterPhase(AIM_TRACK_PHASE_TURN_PREFEED);
-    return 1U;
+    Aim_TrackEnterPhase(AIM_TRACK_PHASE_TURN_WAIT_HOLD);
 }
 
 static uint8_t Aim_HandleTurnFeed(uint32_t now_ms, uint8_t has_target, uint8_t new_frame)
@@ -1074,7 +1113,7 @@ static uint8_t Aim_HandleTurnFeed(uint32_t now_ms, uint8_t has_target, uint8_t n
     int16_t ff_dy = 0;
 
     Aim_TrackEnterPhase(AIM_TRACK_PHASE_TURN_FEED);
-    if ((uint32_t)(now_ms - g_aim_last_step_ms) < AIM_TRACK_INTERVAL_MS)
+    if ((uint32_t)(now_ms - g_aim_last_step_ms) < g_aim_turn_interval_ms)
     {
         return 1U;
     }
@@ -1132,7 +1171,7 @@ static void Aim_BuildTurnFeedCommand(uint32_t now_ms, int16_t *ff_dx, int16_t *f
 
     if (g_aim_turn_last_feed_ms == 0U)
     {
-        dt_s = (float)AIM_TRACK_INTERVAL_MS / 1000.0f;
+        dt_s = (float)g_aim_turn_interval_ms / 1000.0f;
     }
     else
     {
@@ -1155,7 +1194,7 @@ static void Aim_ResetDynamicTrack(void)
     g_aim_hint_turn_dir = 0;
     g_aim_hint_turn_progress_deg = 0.0f;
     g_aim_hint_turn_gyro_z_dps = 0.0f;
-    g_aim_turn_prefeed_done = 0U;
+    g_aim_turn_wait_ready = 0U;
     g_aim_recover_filter_cleared = 0U;
     g_aim_turn_last_feed_progress_deg = 0.0f;
     g_aim_turn_last_feed_ms = 0U;
@@ -1170,7 +1209,7 @@ static void Aim_ResetDynamicTrack(void)
 
 static uint8_t Aim_TrackHintIsTurnPhase(void)
 {
-    return (uint8_t)((g_aim_hint_track_state == TRACK_STATE_CORNER_ADVANCE) ||
+    return (uint8_t)((g_aim_hint_track_state == TRACK_STATE_CORNER_BRAKE) ||
                      (g_aim_hint_track_state == TRACK_STATE_CORNER_WAIT) ||
                      (g_aim_hint_track_state == TRACK_STATE_TURNING) ||
                      (g_aim_hint_track_state == TRACK_STATE_RECOVER_LINE));
@@ -1314,7 +1353,7 @@ static uint8_t Aim_RunClosedLoop(uint8_t use_timeout, uint32_t timeout_ms, uint8
 
     Aim_ResetLockCounters();
     if ((use_track_interval != 0U) &&
-        ((uint32_t)(HAL_GetTick() - g_aim_last_step_ms) < AIM_TRACK_INTERVAL_MS))
+        ((uint32_t)(HAL_GetTick() - g_aim_last_step_ms) < g_aim_track_interval_ms))
     {
         return 1U;
     }
@@ -1379,6 +1418,149 @@ static void Aim_RunOnce(void)
     (void)Aim_RunClosedLoop(1U, g_aim_once_timeout_ms, 0U);
 }
 
+static void Aim_RunPretrack(void)
+{
+    Vision_Target_t raw_target;
+    uint8_t has_target = 0U;
+    uint8_t new_frame = 0U;
+    uint8_t fresh_frame;
+    uint8_t raw_inner;
+    uint8_t filtered_inner;
+    uint8_t predicted_inner;
+    uint8_t raw_exit;
+    uint8_t filtered_exit;
+    uint8_t predicted_exit;
+    uint32_t now_ms;
+    Aim_FilteredTarget_t move_target;
+
+    if (Gimbal_IsBusy() != 0U)
+    {
+        if ((g_aim_hint_track_state == TRACK_STATE_CORNER_BRAKE) ||
+            (g_aim_hint_track_state == TRACK_STATE_CORNER_WAIT))
+        {
+            Aim_TrackEnterPhase(AIM_TRACK_PHASE_TURN_WAIT_HOLD);
+        }
+        else
+        {
+            Aim_TrackEnterPhase(AIM_TRACK_PHASE_MOVING);
+        }
+        return;
+    }
+
+    if (g_aim_track_phase == AIM_TRACK_PHASE_MOVING)
+    {
+        Aim_FilterClear();
+        Aim_ResetLockCounters();
+        Aim_TrackEnterPhase(AIM_TRACK_PHASE_ACQUIRE);
+    }
+
+    now_ms = HAL_GetTick();
+    fresh_frame = Aim_ReadVisionFrame(&raw_target, &has_target, &new_frame);
+    if ((fresh_frame != 0U) && (has_target != 0U))
+    {
+        Aim_UpdateVisionVelocity(&raw_target, new_frame);
+    }
+
+    if ((g_aim_hint_track_state == TRACK_STATE_CORNER_BRAKE) ||
+        (g_aim_hint_track_state == TRACK_STATE_CORNER_WAIT))
+    {
+        Aim_HandleTurnWaitHold((uint8_t)((fresh_frame != 0U) && (has_target != 0U)));
+        return;
+    }
+
+    if (g_aim_hint_track_state == TRACK_STATE_TURNING)
+    {
+        if ((fresh_frame == 0U) || (has_target == 0U))
+        {
+            g_aim_last_error = AIM_ERR_NO_TARGET;
+            Aim_FilterClear();
+            Aim_ResetLockCounters();
+        }
+        else
+        {
+            g_aim_track_miss_start_ms = 0U;
+            g_aim_last_error = AIM_ERR_NONE;
+        }
+        (void)Aim_HandleTurnFeed(now_ms, has_target, new_frame);
+        return;
+    }
+
+    if ((fresh_frame == 0U) || (has_target == 0U))
+    {
+        if (g_aim_track_miss_start_ms == 0U)
+        {
+            g_aim_track_miss_start_ms = now_ms;
+        }
+        g_aim_last_error = AIM_ERR_NO_TARGET;
+        Aim_FilterClear();
+        Aim_ResetLockCounters();
+        Aim_TrackEnterPhase(AIM_TRACK_PHASE_MISS_HOLD);
+        return;
+    }
+
+    g_aim_track_miss_start_ms = 0U;
+    g_aim_last_error = AIM_ERR_NONE;
+
+    if (Aim_FilterReady() == 0U)
+    {
+        Aim_TrackEnterPhase(AIM_TRACK_PHASE_ACQUIRE);
+        return;
+    }
+
+    Aim_BuildLinePredictedTarget(&g_aim_filtered_target, &move_target);
+    raw_inner = Aim_RawWithinTolerance(&raw_target, AIM_LOCK_TOLERANCE_PX);
+    filtered_inner = Aim_FilteredWithinTolerance(&g_aim_filtered_target, AIM_LOCK_TOLERANCE_PX);
+    predicted_inner = Aim_FilteredWithinTolerance(&move_target, AIM_LOCK_TOLERANCE_PX);
+    if ((raw_inner != 0U) && (filtered_inner != 0U) && (predicted_inner != 0U))
+    {
+        Aim_ResetLockCounters();
+        Aim_TrackEnterPhase(AIM_TRACK_PHASE_HOLD);
+        return;
+    }
+
+    raw_exit = (uint8_t)(Aim_RawWithinTolerance(&raw_target, AIM_LOCK_EXIT_TOLERANCE_PX) == 0U);
+    filtered_exit = (uint8_t)(Aim_FilteredWithinTolerance(&g_aim_filtered_target, AIM_LOCK_EXIT_TOLERANCE_PX) == 0U);
+    predicted_exit = (uint8_t)(Aim_FilteredWithinTolerance(&move_target, AIM_LOCK_EXIT_TOLERANCE_PX) == 0U);
+    if ((raw_exit == 0U) && (filtered_exit == 0U) && (predicted_exit == 0U))
+    {
+        Aim_ResetLockCounters();
+        Aim_TrackEnterPhase(AIM_TRACK_PHASE_HOLD);
+        return;
+    }
+
+    if (new_frame == 0U)
+    {
+        return;
+    }
+
+    if ((uint32_t)(now_ms - g_aim_last_step_ms) < g_aim_track_interval_ms)
+    {
+        return;
+    }
+
+    Aim_TrackEnterPhase((move_target.dx != g_aim_filtered_target.dx) ||
+                                (move_target.dy != g_aim_filtered_target.dy)
+                            ? AIM_TRACK_PHASE_LINE_PREDICT
+                            : AIM_TRACK_PHASE_LINE_TRACK);
+
+    if (Aim_MoveByFilteredError(&move_target) == 0U)
+    {
+        g_aim_last_error = (Gimbal_IsCalibrated() == 0U) ? AIM_ERR_CAL : AIM_ERR_GIMBAL;
+        Aim_TrackEnterPhase(AIM_TRACK_PHASE_ERROR);
+        Aim_EnterState(AIM_STATE_ERROR);
+        return;
+    }
+
+    if ((g_aim_last_cmd_dx != 0) || (g_aim_last_cmd_dy != 0))
+    {
+        g_aim_track_move_count++;
+    }
+    g_aim_last_step_ms = now_ms;
+    Aim_FilterClear();
+    Aim_ResetLockCounters();
+    Aim_TrackEnterPhase(AIM_TRACK_PHASE_MOVING);
+}
+
 static void Aim_RunTrack(void)
 {
     Vision_Target_t raw_target;
@@ -1397,7 +1579,12 @@ static void Aim_RunTrack(void)
 
     if (Gimbal_IsBusy() != 0U)
     {
-        if (Aim_TrackHintIsTurnPhase() == 0U)
+        if ((g_aim_hint_track_state == TRACK_STATE_CORNER_BRAKE) ||
+            (g_aim_hint_track_state == TRACK_STATE_CORNER_WAIT))
+        {
+            Aim_TrackEnterPhase(AIM_TRACK_PHASE_TURN_WAIT_HOLD);
+        }
+        else if (Aim_TrackHintIsTurnPhase() == 0U)
         {
             Aim_TrackEnterPhase(AIM_TRACK_PHASE_MOVING);
         }
@@ -1419,6 +1606,30 @@ static void Aim_RunTrack(void)
         Aim_UpdateVisionVelocity(&raw_target, new_frame);
     }
 
+    if ((g_aim_hint_track_state == TRACK_STATE_CORNER_BRAKE) ||
+        (g_aim_hint_track_state == TRACK_STATE_CORNER_WAIT))
+    {
+        Aim_HandleTurnWaitHold((uint8_t)((fresh_frame != 0U) && (has_target != 0U)));
+        return;
+    }
+
+    if (g_aim_hint_track_state == TRACK_STATE_TURNING)
+    {
+        if ((fresh_frame == 0U) || (has_target == 0U))
+        {
+            g_aim_last_error = AIM_ERR_NO_TARGET;
+            Aim_FilterClear();
+            Aim_ResetLockCounters();
+        }
+        else
+        {
+            g_aim_track_miss_start_ms = 0U;
+            g_aim_last_error = AIM_ERR_NONE;
+        }
+        (void)Aim_HandleTurnFeed(now_ms, has_target, new_frame);
+        return;
+    }
+
     if ((fresh_frame == 0U) || (has_target == 0U))
     {
         if (g_aim_track_miss_start_ms == 0U)
@@ -1438,32 +1649,12 @@ static void Aim_RunTrack(void)
             return;
         }
 
-        if (g_aim_hint_track_state == TRACK_STATE_TURNING)
-        {
-            (void)Aim_HandleTurnFeed(now_ms, 0U, 0U);
-        }
-        else
-        {
-            Aim_TrackEnterPhase(AIM_TRACK_PHASE_MISS_HOLD);
-        }
+        Aim_TrackEnterPhase(AIM_TRACK_PHASE_MISS_HOLD);
         return;
     }
 
     g_aim_track_miss_start_ms = 0U;
     g_aim_last_error = AIM_ERR_NONE;
-
-    if ((g_aim_hint_track_state == TRACK_STATE_CORNER_ADVANCE) ||
-        (g_aim_hint_track_state == TRACK_STATE_CORNER_WAIT))
-    {
-        (void)Aim_HandleTurnPrefeed(now_ms);
-        return;
-    }
-
-    if (g_aim_hint_track_state == TRACK_STATE_TURNING)
-    {
-        (void)Aim_HandleTurnFeed(now_ms, has_target, new_frame);
-        return;
-    }
 
     if (g_aim_hint_track_state == TRACK_STATE_RECOVER_LINE)
     {
@@ -1477,7 +1668,6 @@ static void Aim_RunTrack(void)
             g_aim_recover_filter_cleared = 1U;
         }
         Aim_TrackEnterPhase(AIM_TRACK_PHASE_RECOVER_AIM);
-        return;
     }
 
     if (Aim_FilterReady() == 0U)
@@ -1529,7 +1719,7 @@ static void Aim_RunTrack(void)
         return;
     }
 
-    if ((uint32_t)(now_ms - g_aim_last_step_ms) < AIM_TRACK_INTERVAL_MS)
+    if ((uint32_t)(now_ms - g_aim_last_step_ms) < g_aim_track_interval_ms)
     {
         return;
     }
@@ -1914,8 +2104,8 @@ static const char *Aim_GetTrackPhaseName(Aim_TrackPhase_t phase)
         return "LINE_TRACK";
     case AIM_TRACK_PHASE_LINE_PREDICT:
         return "LINE_PREDICT";
-    case AIM_TRACK_PHASE_TURN_PREFEED:
-        return "TURN_PREFEED";
+    case AIM_TRACK_PHASE_TURN_WAIT_HOLD:
+        return "TURN_WAIT_HOLD";
     case AIM_TRACK_PHASE_TURN_FEED:
         return "TURN_FEED";
     case AIM_TRACK_PHASE_RECOVER_AIM:

@@ -9,7 +9,9 @@
 
 #define APP_VISION_ONLINE_TIMEOUT_MS (1000U)
 #define APP_VISION_LINE_BUF_SIZE     (128U)
-#define APP_VISION_FIELD_COUNT       (7U)
+#define APP_VISION_FIELD_COUNT       (8U)
+#define APP_VISION_COORD_MIN         (0L)
+#define APP_VISION_COORD_MAX         (639L)
 
 static uint8_t g_vision_enabled = 1U;
 static uint8_t g_vision_listening = 0U;
@@ -37,6 +39,7 @@ static uint8_t Vision_ChecksumIsValid(const char *line, char **payload_end);
 static int8_t Vision_HexNibble(char ch);
 static uint8_t Vision_ParseFields(char *payload, long fields[APP_VISION_FIELD_COUNT]);
 static uint8_t Vision_ValueInRange(long value, long min_value, long max_value);
+static int16_t Vision_ClampInt16(long value);
 static uint32_t Vision_GetAgeMs(void);
 static const char *Vision_GetStatusLine(void);
 
@@ -50,7 +53,7 @@ void Vision_Init(void)
     g_vision_frames_ok = 0U;
     g_vision_frames_bad = 0U;
     g_vision_state = VISION_STATE_LISTENING;
-    (void)memset(&g_vision_target, 0, sizeof(g_vision_target));
+    Vision_ClearTarget();
     Vision_ResetLineBuffers();
     Vision_ToolsInit();
     Vision_StartReceive();
@@ -75,6 +78,7 @@ void Vision_Poll(void)
     if ((g_vision_last_rx_ms != 0U) &&
         ((uint32_t)(HAL_GetTick() - g_vision_last_rx_ms) > APP_VISION_ONLINE_TIMEOUT_MS))
     {
+        Vision_ClearTarget();
         g_vision_state = VISION_STATE_TIMEOUT;
     }
 }
@@ -147,16 +151,28 @@ void Vision_SetEnabled(uint8_t enabled)
     if (g_vision_enabled == 0U)
     {
         g_vision_listening = 0U;
+        g_vision_last_rx_ms = 0U;
         g_vision_state = VISION_STATE_DISABLED;
+        Vision_ClearTarget();
         Vision_ResetLineBuffers();
         Vision_StreamSetEnabled(0U);
         (void)HAL_UART_AbortReceive(&huart2);
         return;
     }
 
+    g_vision_last_rx_ms = 0U;
     g_vision_state = VISION_STATE_LISTENING;
+    Vision_ClearTarget();
     Vision_ResetLineBuffers();
     Vision_StartReceive();
+}
+
+void Vision_ClearTarget(void)
+{
+    (void)memset(&g_vision_target, 0, sizeof(g_vision_target));
+    g_vision_target.frames_ok = g_vision_frames_ok;
+    g_vision_target.frames_bad = g_vision_frames_bad;
+    g_vision_target.rx_total = g_vision_rx_total;
 }
 
 uint8_t Vision_IsEnabled(void)
@@ -186,6 +202,20 @@ uint8_t Vision_GetTarget(Vision_Target_t *target)
     }
 
     return (uint8_t)((Vision_IsOnline() != 0U) && (g_vision_target.valid != 0U));
+}
+
+uint8_t Vision_SetParam(const char *name, float value)
+{
+    (void)name;
+    (void)value;
+    return 0U;
+}
+
+uint8_t Vision_GetParam(const char *name, float *value)
+{
+    (void)name;
+    (void)value;
+    return 0U;
 }
 
 Vision_State_t Vision_GetState(void)
@@ -219,10 +249,12 @@ const char *Vision_GetStateName(void)
         return "LISTENING";
     case VISION_STATE_LINE_PENDING:
         return "LINE_PENDING";
-    case VISION_STATE_TARGET_VALID:
-        return "TARGET_VALID";
+    case VISION_STATE_PAIR_VALID:
+        return "PAIR_VALID";
     case VISION_STATE_NO_TARGET:
         return "NO_TARGET";
+    case VISION_STATE_NO_LASER:
+        return "NO_LASER";
     case VISION_STATE_TIMEOUT:
         return "TIMEOUT";
     default:
@@ -246,7 +278,7 @@ void Vision_FormatStatus(char *buffer, size_t buffer_size, const char *prefix)
 
     (void)snprintf(buffer,
                    buffer_size,
-                   "%s VISION state=%s en=%u online=%u age=%lu rx=%lu ok=%lu bad=%lu seq=%u valid=%u x=%d y=%d dx=%d dy=%d area=%u line=%s",
+                   "%s VISION state=%s en=%u online=%u age=%lu rx=%lu ok=%lu bad=%lu seq=%u pair=%u tv=%u target=%d,%d lv=%u laser=%d,%d dx=%d dy=%d area=%u line=%s",
                    prefix,
                    Vision_GetStateName(),
                    (unsigned int)g_vision_enabled,
@@ -257,8 +289,12 @@ void Vision_FormatStatus(char *buffer, size_t buffer_size, const char *prefix)
                    (unsigned long)g_vision_frames_bad,
                    (unsigned int)g_vision_target.seq,
                    (unsigned int)g_vision_target.valid,
+                   (unsigned int)g_vision_target.target_valid,
                    (int)g_vision_target.x,
                    (int)g_vision_target.y,
+                   (unsigned int)g_vision_target.laser_valid,
+                   (int)g_vision_target.laser_x,
+                   (int)g_vision_target.laser_y,
                    (int)g_vision_target.dx,
                    (int)g_vision_target.dy,
                    (unsigned int)g_vision_target.area,
@@ -340,7 +376,18 @@ static void Vision_ProcessPendingLine(void)
         g_vision_target.frames_bad = g_vision_frames_bad;
         g_vision_target.rx_total = g_vision_rx_total;
         g_vision_target.age_ms = Vision_GetAgeMs();
-        g_vision_state = (g_vision_target.valid != 0U) ? VISION_STATE_TARGET_VALID : VISION_STATE_NO_TARGET;
+        if (g_vision_target.valid != 0U)
+        {
+            g_vision_state = VISION_STATE_PAIR_VALID;
+        }
+        else if (g_vision_target.target_valid != 0U)
+        {
+            g_vision_state = VISION_STATE_NO_LASER;
+        }
+        else
+        {
+            g_vision_state = VISION_STATE_NO_TARGET;
+        }
         Vision_ToolsOnFrame(&g_vision_target, raw_line);
     }
     else
@@ -363,7 +410,7 @@ static uint8_t Vision_ParseFrame(char *line)
         return 0U;
     }
 
-    if ((line[0] != '$') || (line[1] != 'V') || (line[2] != ','))
+    if ((line[0] != '$') || (line[1] != 'P') || (line[2] != ','))
     {
         return 0U;
     }
@@ -381,22 +428,57 @@ static uint8_t Vision_ParseFrame(char *line)
 
     if ((Vision_ValueInRange(fields[0], 0L, 65535L) == 0U) ||
         (Vision_ValueInRange(fields[1], 0L, 1L) == 0U) ||
-        (Vision_ValueInRange(fields[2], -32768L, 32767L) == 0U) ||
-        (Vision_ValueInRange(fields[3], -32768L, 32767L) == 0U) ||
-        (Vision_ValueInRange(fields[4], -32768L, 32767L) == 0U) ||
-        (Vision_ValueInRange(fields[5], -32768L, 32767L) == 0U) ||
-        (Vision_ValueInRange(fields[6], 0L, 65535L) == 0U))
+        (Vision_ValueInRange(fields[2], APP_VISION_COORD_MIN, APP_VISION_COORD_MAX) == 0U) ||
+        (Vision_ValueInRange(fields[3], APP_VISION_COORD_MIN, APP_VISION_COORD_MAX) == 0U) ||
+        (Vision_ValueInRange(fields[4], 0L, 1L) == 0U) ||
+        (Vision_ValueInRange(fields[5], APP_VISION_COORD_MIN, APP_VISION_COORD_MAX) == 0U) ||
+        (Vision_ValueInRange(fields[6], APP_VISION_COORD_MIN, APP_VISION_COORD_MAX) == 0U) ||
+        (Vision_ValueInRange(fields[7], 0L, 65535L) == 0U))
     {
         return 0U;
     }
 
     g_vision_target.seq = (uint16_t)fields[0];
-    g_vision_target.valid = (uint8_t)fields[1];
-    g_vision_target.x = (int16_t)fields[2];
-    g_vision_target.y = (int16_t)fields[3];
-    g_vision_target.dx = (int16_t)fields[4];
-    g_vision_target.dy = (int16_t)fields[5];
-    g_vision_target.area = (uint16_t)fields[6];
+    g_vision_target.target_valid = (uint8_t)fields[1];
+    g_vision_target.laser_valid = (uint8_t)fields[4];
+    g_vision_target.valid = (uint8_t)((g_vision_target.target_valid != 0U) &&
+                                      (g_vision_target.laser_valid != 0U));
+
+    if (g_vision_target.target_valid != 0U)
+    {
+        g_vision_target.x = (int16_t)fields[2];
+        g_vision_target.y = (int16_t)fields[3];
+        g_vision_target.area = (uint16_t)fields[7];
+    }
+    else
+    {
+        g_vision_target.x = 0;
+        g_vision_target.y = 0;
+        g_vision_target.area = 0U;
+    }
+
+    if (g_vision_target.laser_valid != 0U)
+    {
+        g_vision_target.laser_x = (int16_t)fields[5];
+        g_vision_target.laser_y = (int16_t)fields[6];
+    }
+    else
+    {
+        g_vision_target.laser_x = 0;
+        g_vision_target.laser_y = 0;
+    }
+
+    if (g_vision_target.valid != 0U)
+    {
+        g_vision_target.dx = Vision_ClampInt16((long)g_vision_target.x - (long)g_vision_target.laser_x);
+        g_vision_target.dy = Vision_ClampInt16((long)g_vision_target.y - (long)g_vision_target.laser_y);
+    }
+    else
+    {
+        g_vision_target.dx = 0;
+        g_vision_target.dy = 0;
+    }
+
     return 1U;
 }
 
@@ -502,6 +584,21 @@ static uint8_t Vision_ParseFields(char *payload, long fields[APP_VISION_FIELD_CO
 static uint8_t Vision_ValueInRange(long value, long min_value, long max_value)
 {
     return (uint8_t)((value >= min_value) && (value <= max_value));
+}
+
+static int16_t Vision_ClampInt16(long value)
+{
+    if (value > 32767L)
+    {
+        return 32767;
+    }
+
+    if (value < -32768L)
+    {
+        return (int16_t)-32768;
+    }
+
+    return (int16_t)value;
 }
 
 static uint32_t Vision_GetAgeMs(void)

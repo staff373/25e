@@ -12,7 +12,7 @@ typedef enum
 {
     TRACK_STATE_IDLE = 0,
     TRACK_STATE_LINE_FOLLOW,
-    TRACK_STATE_CORNER_ADVANCE,
+    TRACK_STATE_CORNER_BRAKE,
     TRACK_STATE_CORNER_WAIT,
     TRACK_STATE_TURNING,
     TRACK_STATE_RECOVER_LINE,
@@ -51,6 +51,8 @@ uint8_t Track_GetTargetLaps(void);
 uint8_t Track_GetLapsDone(void);
 uint8_t Track_GetCornerCount(void);
 uint32_t Track_GetElapsedMs(void);
+void Track_SetAdvTurnEnabled(uint8_t enabled);
+uint8_t Track_IsAdvTurnEnabled(void);
 uint8_t Track_ApplyPreset(Track_Preset_t preset);
 Track_Preset_t Track_GetPreset(void);
 const char *Track_GetPresetName(void);
