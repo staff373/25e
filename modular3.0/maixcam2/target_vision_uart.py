@@ -22,7 +22,7 @@ MIN_YOLO_AREA = 16
 ROI_PADDING_SCALE = 0.35
 ROI_MIN_PADDING = 24
 ROI_MIN_SIZE = 24
-ROI_RESCAN_INTERVAL_FRAMES = 8  # Lower YOLO rate; tune back to 3 or 5 if refine loses lock.
+ROI_RESCAN_INTERVAL_FRAMES = 3
 REFINE_MAX_MISS_FRAMES = 3
 REFINE_MIN_QUALITY = 0.40
 
@@ -30,7 +30,17 @@ ROI_TRACK_MIN_W = 160
 ROI_TRACK_MIN_H = 120
 ROI_GEOMETRY_SCALE = 1.25
 ROI_FALLBACK_SCALE = 1.55
+ROI_HARD_MAX_YOLO_AREA_RATIO = 2.5
+ROI_HARD_MAX_IMAGE_AREA_RATIO = 0.35
 YOLO_CONFIRM_EXPAND_MAX_QUALITY = 0.65
+YOLO_FORCE_RESET_MIN_IOU = 0.08
+YOLO_FORCE_RESET_CENTER_RATIO = 0.70
+YOLO_FORCE_RESET_MAX_AREA_RATIO = 3.0
+YOLO_FALLBACK_KEEP_FRAMES = 12
+BLACK_YOLO_CENTER_MAX_RATIO = 0.55
+BLACK_YOLO_MIN_AREA_RATIO = 0.50
+BLACK_YOLO_MAX_AREA_RATIO = 18.0
+BLACK_YOLO_MIN_SIZE_RATIO = 0.75
 GEOMETRY_GAIN_X = 1.0
 GEOMETRY_GAIN_Y = 1.0
 GEOMETRY_OFFSET_X = 0
@@ -38,7 +48,10 @@ GEOMETRY_OFFSET_Y = 0
 
 BLACK_THRESHOLDS = [[0, 45, -20, 20, -20, 20]]
 WHITE_THRESHOLDS = [[45, 100, -20, 20, -50, 20]]
-LASER_THRESHOLDS = [[95, 100, -10, 10, -10, 10]]
+LASER_THRESHOLDS = [
+    [0, 100, -116, 127, -13, 127],
+]
+LASER_INVERT = True
 
 BLACK_BLOB_PIXELS_THRESHOLD = 30
 BLACK_BLOB_AREA_THRESHOLD = 80
@@ -49,10 +62,25 @@ WHITE_MERGE_MARGIN = 8
 LASER_BLOB_PIXELS_THRESHOLD = 2
 LASER_BLOB_AREA_THRESHOLD = 8
 LASER_MERGE_MARGIN = 2
+LASER_TRACK_ROI_SIZE = 96
+LASER_TRACK_KEEP_FRAMES = 10
+LASER_TRACK_PREDICT_GAIN = 1.0
+LASER_TRACK_MAX_SIDE = 96
+LASER_TRACK_MAX_AREA_RATIO = 0.35
+LASER_TRACK_MAX_ASPECT = 8.0
+LASER_TRACK_MIN_COMPACT = 0.05
 LASER_MAX_SIDE = 40
 LASER_MAX_AREA_RATIO = 0.04
-LASER_LAST_ROI_SIZE = 180
-LASER_TARGET_PADDING_SCALE = 1.20
+LASER_MAX_ASPECT = 2.40
+LASER_MIN_COMPACT = 0.20
+LASER_PAPER_INSET_PX = 0
+LASER_GATE_MIN_W = 12
+LASER_GATE_MIN_H = 12
+
+LASER_STATE_NO_TARGET = "NO_TARGET"
+LASER_STATE_SEARCH_PAPER = "SEARCH_PAPER"
+LASER_STATE_LOCKED = "LOCKED"
+LASER_STATE_LOST = "LOST"
 
 WARMUP_FRAMES = 5
 DISPLAY_INTERVAL_MS = 200
@@ -184,7 +212,7 @@ def clear_tracking_context(ctx, reason):
     ctx["last_yolo_rect"] = None
     ctx["last_yolo_seed_target"] = empty_uart_target()
     ctx["last_target"] = empty_target()
-    ctx["last_laser"] = empty_laser()
+    reset_laser_context(ctx, LASER_STATE_NO_TARGET, reason)
     ctx["refine_miss"] = 0
     ctx["max_refine_miss"] = 0
     ctx["last_rescan_reason"] = reason
@@ -306,6 +334,15 @@ def init_context():
         "last_yolo_seed_target": empty_uart_target(),
         "last_target": empty_target(),
         "last_laser": empty_laser(),
+        "laser_state": LASER_STATE_NO_TARGET,
+        "laser_gate": None,
+        "laser_gate_source": "none",
+        "laser_track_valid": 0,
+        "laser_track_x": 0,
+        "laser_track_y": 0,
+        "laser_track_vx": 0,
+        "laser_track_vy": 0,
+        "laser_track_frame": -LASER_TRACK_KEEP_FRAMES,
         "last_rescan_reason": "startup",
         "last_error": "",
         "yolo_frames": 0,
@@ -500,6 +537,24 @@ def rect_from_center(cx, cy, width, height, img_width_value, img_height_value):
     return {"x": x0, "y": y0, "w": width, "h": height}
 
 
+def rect_around_point(cx, cy, width, height, img_width_value, img_height_value):
+    width = min(max(1, int(width)), img_width_value)
+    height = min(max(1, int(height)), img_height_value)
+
+    x0 = int(cx - (width // 2))
+    y0 = int(cy - (height // 2))
+    if x0 < 0:
+        x0 = 0
+    if y0 < 0:
+        y0 = 0
+    if x0 + width > img_width_value:
+        x0 = img_width_value - width
+    if y0 + height > img_height_value:
+        y0 = img_height_value - height
+
+    return {"x": x0, "y": y0, "w": width, "h": height}
+
+
 def rect_union(a, b):
     if a is None:
         return b
@@ -534,6 +589,19 @@ def rect_intersection_area(a, b):
     if x1 <= x0 or y1 <= y0:
         return 0
     return (x1 - x0) * (y1 - y0)
+
+
+def rect_intersection(a, b):
+    if a is None or b is None:
+        return None
+
+    x0 = max(a["x"], b["x"])
+    y0 = max(a["y"], b["y"])
+    x1 = min(a["x"] + a["w"], b["x"] + b["w"])
+    y1 = min(a["y"] + a["h"], b["y"] + b["h"])
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
 
 
 def inset_rect(rect, x_ratio, y_ratio):
@@ -641,11 +709,22 @@ def blob_center(blob, rect):
         return rect_center(rect)
 
 
-def safe_find_blobs(img, thresholds, roi=None, pixels_threshold=10, area_threshold=10, merge=True, margin=0):
+def safe_find_blobs(
+    img,
+    thresholds,
+    roi=None,
+    pixels_threshold=10,
+    area_threshold=10,
+    merge=True,
+    margin=0,
+    invert=False,
+):
     kwargs = {
         "pixels_threshold": pixels_threshold,
         "area_threshold": area_threshold,
     }
+    if invert:
+        kwargs["invert"] = True
     if roi is not None:
         kwargs["roi"] = [roi["x"], roi["y"], roi["w"], roi["h"]]
 
@@ -720,7 +799,52 @@ def empty_laser():
         "source": "none",
         "reason": "",
         "rect": None,
+        "state": LASER_STATE_NO_TARGET,
+        "gate": None,
+        "gate_source": "none",
     }
+
+
+def reset_laser_context(ctx, state=LASER_STATE_NO_TARGET, reason="no_target"):
+    laser = empty_laser()
+    laser["state"] = state
+    laser["reason"] = reason
+    if ctx is not None:
+        ctx["last_laser"] = laser
+        ctx["laser_state"] = state
+        ctx["laser_gate"] = None
+        ctx["laser_gate_source"] = "none"
+        ctx["laser_track_valid"] = 0
+        ctx["laser_track_x"] = 0
+        ctx["laser_track_y"] = 0
+        ctx["laser_track_vx"] = 0
+        ctx["laser_track_vy"] = 0
+        ctx["laser_track_frame"] = int(ctx.get("frame_count", 0)) - LASER_TRACK_KEEP_FRAMES
+    return laser
+
+
+def update_laser_context(ctx, laser, state, gate=None, gate_source="none"):
+    if laser is None:
+        laser = empty_laser()
+    laser["state"] = state
+    laser["gate"] = gate
+    laser["gate_source"] = gate_source
+    if ctx is not None:
+        ctx["laser_state"] = state
+        ctx["laser_gate"] = gate
+        ctx["laser_gate_source"] = gate_source
+        if laser.get("valid", 0) != 0:
+            if ctx.get("laser_track_valid", 0) != 0:
+                ctx["laser_track_vx"] = int(laser["x"]) - int(ctx.get("laser_track_x", laser["x"]))
+                ctx["laser_track_vy"] = int(laser["y"]) - int(ctx.get("laser_track_y", laser["y"]))
+            else:
+                ctx["laser_track_vx"] = 0
+                ctx["laser_track_vy"] = 0
+            ctx["laser_track_valid"] = 1
+            ctx["laser_track_x"] = int(laser["x"])
+            ctx["laser_track_y"] = int(laser["y"])
+            ctx["laser_track_frame"] = int(ctx.get("frame_count", 0))
+    return laser
 
 
 def black_frame_score(rect, roi):
@@ -882,74 +1006,121 @@ def fit_black_white_geometry(black_rect, white_rect, black_quality, white_qualit
     return target_x, target_y, quality
 
 
-def expand_rect(rect, padding, width, height):
+def laser_rect_usable(rect):
+    return rect is not None and rect["w"] >= LASER_GATE_MIN_W and rect["h"] >= LASER_GATE_MIN_H
+
+
+def inset_rect_px(rect, inset_px, width, height):
+    rect = clamp_rect(rect, width, height)
     if rect is None:
         return None
 
-    return clamp_rect(
-        {
-            "x": rect["x"] - padding,
-            "y": rect["y"] - padding,
-            "w": rect["w"] + (2 * padding),
-            "h": rect["h"] + (2 * padding),
-        },
-        width,
-        height,
-    )
+    inset = max(0, int(inset_px))
+    if inset <= 0:
+        return rect if laser_rect_usable(rect) else None
+
+    if rect["w"] <= (2 * inset + LASER_GATE_MIN_W) or rect["h"] <= (2 * inset + LASER_GATE_MIN_H):
+        return rect if laser_rect_usable(rect) else None
+
+    gate = {
+        "x": rect["x"] + inset,
+        "y": rect["y"] + inset,
+        "w": rect["w"] - (2 * inset),
+        "h": rect["h"] - (2 * inset),
+    }
+    gate = clamp_rect(gate, width, height)
+    return gate if laser_rect_usable(gate) else None
 
 
-def append_laser_roi(rois, name, rect, width, height):
+def laser_gate_rect_from_target(target, width, height):
+    if target is None or target.get("valid", 0) == 0:
+        return None, "none", "no_target"
+
+    if target.get("source", "") == "black_frame_fallback":
+        return None, "none", "untrusted_black_fallback"
+    if target.get("source", "") == "black_frame_yolo_constrained":
+        return None, "none", "untrusted_black_yolo"
+
+    for source in ("white_rect", "paper_rect"):
+        rect = target.get(source)
+        gate = inset_rect_px(rect, LASER_PAPER_INSET_PX, width, height)
+        if laser_rect_usable(gate):
+            return gate, source, "paper_gate"
+
+    return None, "none", "no_paper_gate"
+
+
+def append_laser_roi(rois, name, rect, width, height, gate_rect=None):
     roi = clamp_rect(rect, width, height)
+    if gate_rect is not None:
+        roi = rect_intersection(roi, gate_rect)
     if roi is None or roi["w"] < 4 or roi["h"] < 4:
         return
 
     rois.append((name, roi))
 
 
-def laser_search_rois(img, ctx, target=None):
+def laser_search_rois(img, ctx, gate_rect, gate_source):
     width = img_width(img)
     height = img_height(img)
     rois = []
+    if gate_rect is None:
+        return rois
+
+    if ctx is not None and ctx.get("laser_track_valid", 0) != 0:
+        age_frames = int(ctx.get("frame_count", 0)) - int(ctx.get("laser_track_frame", -LASER_TRACK_KEEP_FRAMES))
+        if 0 <= age_frames <= LASER_TRACK_KEEP_FRAMES:
+            pred_x = int(float(ctx.get("laser_track_x", 0)) + (float(ctx.get("laser_track_vx", 0)) * LASER_TRACK_PREDICT_GAIN))
+            pred_y = int(float(ctx.get("laser_track_y", 0)) + (float(ctx.get("laser_track_vy", 0)) * LASER_TRACK_PREDICT_GAIN))
+            pred_x = clamp(pred_x, 0, width - 1)
+            pred_y = clamp(pred_y, 0, height - 1)
+            if rect_contains_point(gate_rect, pred_x, pred_y):
+                append_laser_roi(
+                    rois,
+                    "laser_predict",
+                    rect_around_point(
+                        pred_x,
+                        pred_y,
+                        LASER_TRACK_ROI_SIZE,
+                        LASER_TRACK_ROI_SIZE,
+                        width,
+                        height,
+                    ),
+                    width,
+                    height,
+                    gate_rect,
+                )
 
     last_laser = ctx.get("last_laser", empty_laser()) if ctx is not None else empty_laser()
-    if last_laser.get("valid", 0) != 0:
+    if last_laser.get("valid", 0) != 0 and rect_contains_point(gate_rect, last_laser["x"], last_laser["y"]):
         append_laser_roi(
             rois,
             "laser_last",
-            rect_from_center(
+            rect_around_point(
                 last_laser["x"],
                 last_laser["y"],
-                LASER_LAST_ROI_SIZE,
-                LASER_LAST_ROI_SIZE,
+                LASER_TRACK_ROI_SIZE,
+                LASER_TRACK_ROI_SIZE,
                 width,
                 height,
             ),
             width,
             height,
+            gate_rect,
         )
 
-    if target is not None:
-        for name in ("white_rect", "black_rect", "paper_rect"):
-            rect = target.get(name)
-            if rect is None:
-                continue
-            padding = max(ROI_MIN_PADDING, int(float(max(rect["w"], rect["h"])) * LASER_TARGET_PADDING_SCALE))
-            append_laser_roi(rois, name, expand_rect(rect, padding, width, height), width, height)
-
-    if ctx is not None:
-        roi = ctx.get("roi")
-        if roi is not None:
-            padding = max(ROI_MIN_PADDING, int(max(roi["w"], roi["h"]) * 0.50))
-            append_laser_roi(rois, "track_roi", expand_rect(roi, padding, width, height), width, height)
-
-    append_laser_roi(rois, "full", {"x": 0, "y": 0, "w": width, "h": height}, width, height)
+    append_laser_roi(rois, gate_source, gate_rect, width, height, gate_rect)
     return rois
 
 
-def detect_laser_in_roi(img, search_roi, source):
+def detect_laser_in_roi(img, search_roi, source, gate_rect):
     if search_roi is None or search_roi["w"] < 4 or search_roi["h"] < 4:
         laser = empty_laser()
         laser["reason"] = "no_laser_roi"
+        return laser
+    if gate_rect is None:
+        laser = empty_laser()
+        laser["reason"] = "no_paper_gate"
         return laser
 
     width = img_width(img)
@@ -962,6 +1133,7 @@ def detect_laser_in_roi(img, search_roi, source):
         area_threshold=LASER_BLOB_AREA_THRESHOLD,
         merge=True,
         margin=LASER_MERGE_MARGIN,
+        invert=LASER_INVERT,
     )
     if err:
         laser = empty_laser()
@@ -970,26 +1142,51 @@ def detect_laser_in_roi(img, search_roi, source):
 
     best = None
     best_score = -1.0
-    search_area = max(1, rect_area(search_roi))
-    max_area = max(LASER_BLOB_AREA_THRESHOLD, int(float(search_area) * LASER_MAX_AREA_RATIO))
+    gate_area = max(1, rect_area(gate_rect))
+    local_search = 1 if (source == "laser_last" or source == "laser_predict") else 0
+    max_area_ratio = LASER_TRACK_MAX_AREA_RATIO if local_search != 0 else LASER_MAX_AREA_RATIO
+    max_side = LASER_TRACK_MAX_SIDE if local_search != 0 else LASER_MAX_SIDE
+    max_aspect = LASER_TRACK_MAX_ASPECT if local_search != 0 else LASER_MAX_ASPECT
+    min_compact = LASER_TRACK_MIN_COMPACT if local_search != 0 else LASER_MIN_COMPACT
+    max_area = max(LASER_BLOB_AREA_THRESHOLD, int(float(gate_area) * max_area_ratio))
+    reject_reason = "laser_miss"
 
     for blob in blobs:
         rect = attach_blob_geometry(blob_rect(blob, width, height), blob)
         if rect is None:
             continue
 
+        cx, cy = geometry_center(rect)
+        if not rect_contains_point(gate_rect, cx, cy):
+            reject_reason = "outside_paper"
+            continue
+
         area = rect_area(rect)
         if area < LASER_BLOB_AREA_THRESHOLD:
+            reject_reason = "laser_area_small"
             continue
         if area > max_area:
+            reject_reason = "laser_area_large"
             continue
-        if rect["w"] > LASER_MAX_SIDE or rect["h"] > LASER_MAX_SIDE:
+        if rect["w"] > max_side or rect["h"] > max_side:
+            reject_reason = "laser_side_large"
+            continue
+
+        long_side = max(rect["w"], rect["h"])
+        short_side = max(1, min(rect["w"], rect["h"]))
+        aspect = float(long_side) / float(short_side)
+        if aspect > max_aspect:
+            reject_reason = "laser_streak"
             continue
 
         pixels = blob_pixels(blob, rect)
         compact = float(pixels) / float(max(1, area))
-        side_score = 1.0 - (float(max(rect["w"], rect["h"])) / float(max(1, LASER_MAX_SIDE)))
-        score = float(pixels) + (20.0 * compact) + (10.0 * clamp_float(side_score, 0.0, 1.0))
+        if compact < min_compact:
+            reject_reason = "laser_not_compact"
+            continue
+
+        center_x, center_y = geometry_center(rect)
+        score = float(area)
         if score > best_score:
             best_score = score
             best = {
@@ -997,14 +1194,18 @@ def detect_laser_in_roi(img, search_roi, source):
                 "pixels": pixels,
                 "area": area,
                 "compact": compact,
+                "aspect": aspect,
+                "center_x": center_x,
+                "center_y": center_y,
             }
 
     if best is None:
         laser = empty_laser()
-        laser["reason"] = "laser_miss"
+        laser["reason"] = reject_reason
         return laser
 
-    cx, cy = geometry_center(best["rect"])
+    cx = best["center_x"]
+    cy = best["center_y"]
     quality = 0.45 + (0.35 * clamp_float(float(best["pixels"]) / float(max_area), 0.0, 1.0))
     quality += 0.20 * clamp_float(best["compact"], 0.0, 1.0)
     quality = clamp_float(quality, 0.0, 1.0)
@@ -1015,23 +1216,37 @@ def detect_laser_in_roi(img, search_roi, source):
         "quality": quality,
         "area": best["area"],
         "source": source,
-        "reason": "laser_hit",
+        "reason": "laser_blob_center",
         "rect": best["rect"],
     }
 
 
 def detect_laser(img, ctx, target=None):
-    last_reason = "no_laser_roi"
+    width = img_width(img)
+    height = img_height(img)
+    gate_rect, gate_source, gate_reason = laser_gate_rect_from_target(target, width, height)
+    if gate_rect is None:
+        laser = empty_laser()
+        laser["source"] = "paper_gate"
+        laser["reason"] = gate_reason
+        return update_laser_context(ctx, laser, LASER_STATE_NO_TARGET, None, gate_source)
 
-    for source, search_roi in laser_search_rois(img, ctx, target):
-        laser = detect_laser_in_roi(img, search_roi, source)
+    if ctx is not None:
+        ctx["laser_state"] = LASER_STATE_SEARCH_PAPER
+        ctx["laser_gate"] = gate_rect
+        ctx["laser_gate_source"] = gate_source
+
+    last_reason = "laser_miss"
+    for source, search_roi in laser_search_rois(img, ctx, gate_rect, gate_source):
+        laser = detect_laser_in_roi(img, search_roi, source, gate_rect)
         if laser.get("valid", 0) != 0:
-            return laser
+            return update_laser_context(ctx, laser, LASER_STATE_LOCKED, gate_rect, gate_source)
         last_reason = "{}:{}".format(source, laser.get("reason", "laser_miss"))
 
     laser = empty_laser()
     laser["reason"] = last_reason
-    return laser
+    laser["source"] = gate_source
+    return update_laser_context(ctx, laser, LASER_STATE_LOST, gate_rect, gate_source)
 
 
 def make_target(valid, x, y, quality, source, reason, black_rect=None, paper_rect=None, white_rect=None):
@@ -1291,7 +1506,163 @@ def refine_roi(img, roi):
 
 
 def refine_hit(target):
+    if target.get("source", "") == "black_frame_fallback":
+        return False
     return target.get("valid", 0) != 0 and target.get("quality", 0.0) >= REFINE_MIN_QUALITY
+
+
+def make_target_from_yolo(ctx, img, reason):
+    if ctx is None:
+        return empty_target()
+
+    rect = ctx.get("last_yolo_rect")
+    if rect is None:
+        target = empty_target()
+        target["reason"] = "no_yolo_rect"
+        return target
+
+    age_frames = int(ctx.get("frame_count", 0)) - int(ctx.get("last_yolo_frame", -YOLO_FALLBACK_KEEP_FRAMES))
+    if age_frames < 0 or age_frames > YOLO_FALLBACK_KEEP_FRAMES:
+        target = empty_target()
+        target["reason"] = "stale_yolo"
+        return target
+
+    width = img_width(img)
+    height = img_height(img)
+    rect = clamp_rect(rect, width, height)
+    if rect is None:
+        target = empty_target()
+        target["reason"] = "bad_yolo_rect"
+        return target
+
+    roi = make_roi_from_rect(rect, width, height)
+    if roi is None:
+        roi = rect
+
+    cx, cy = rect_center(rect)
+    return make_target(
+        1,
+        cx,
+        cy,
+        REFINE_MIN_QUALITY,
+        "yolo_fallback",
+        reason,
+        paper_rect=roi,
+    )
+
+
+def recent_yolo_roi(ctx, img):
+    if ctx is None:
+        return None
+
+    rect = ctx.get("last_yolo_rect")
+    if rect is None:
+        return None
+
+    age_frames = int(ctx.get("frame_count", 0)) - int(ctx.get("last_yolo_frame", -YOLO_FALLBACK_KEEP_FRAMES))
+    if age_frames < 0 or age_frames > YOLO_FALLBACK_KEEP_FRAMES:
+        return None
+
+    width = img_width(img)
+    height = img_height(img)
+    rect = clamp_rect(rect, width, height)
+    if rect is None:
+        return None
+
+    roi = make_roi_from_rect(rect, width, height)
+    if roi is None:
+        return rect
+    return roi
+
+
+def promote_black_frame_with_yolo(ctx, img, target):
+    if target is None or target.get("source", "") != "black_frame_fallback":
+        return target
+
+    black_rect = target.get("black_rect")
+    if black_rect is None:
+        return target
+
+    yolo_rect = ctx.get("last_yolo_rect") if ctx is not None else None
+    if yolo_rect is None:
+        target["reason"] = "{} no_recent_yolo".format(target.get("reason", ""))
+        return target
+
+    age_frames = int(ctx.get("frame_count", 0)) - int(ctx.get("last_yolo_frame", -YOLO_FALLBACK_KEEP_FRAMES))
+    if age_frames < 0 or age_frames > YOLO_FALLBACK_KEEP_FRAMES:
+        target["reason"] = "{} stale_yolo".format(target.get("reason", ""))
+        return target
+
+    width = img_width(img)
+    height = img_height(img)
+    black_rect = clamp_rect(black_rect, width, height)
+    yolo_rect = clamp_rect(yolo_rect, width, height)
+    if black_rect is None or yolo_rect is None:
+        target["reason"] = "{} bad_constraint_rect".format(target.get("reason", ""))
+        return target
+
+    yolo_cx, yolo_cy = rect_center(yolo_rect)
+    if not rect_contains_point(black_rect, yolo_cx, yolo_cy):
+        target["reason"] = "{} yolo_outside_black".format(target.get("reason", ""))
+        return target
+
+    black_cx, black_cy = geometry_center(black_rect)
+    center_dx = abs(yolo_cx - black_cx) / float(max(1, black_rect["w"]))
+    center_dy = abs(yolo_cy - black_cy) / float(max(1, black_rect["h"]))
+    if center_dx > BLACK_YOLO_CENTER_MAX_RATIO or center_dy > BLACK_YOLO_CENTER_MAX_RATIO:
+        target["reason"] = "{} yolo_far_from_black".format(target.get("reason", ""))
+        return target
+
+    area_ratio = float(rect_area(black_rect)) / float(max(1, rect_area(yolo_rect)))
+    if area_ratio < BLACK_YOLO_MIN_AREA_RATIO or area_ratio > BLACK_YOLO_MAX_AREA_RATIO:
+        target["reason"] = "{} yolo_black_area_ratio".format(target.get("reason", ""))
+        return target
+
+    if black_rect["w"] < int(float(yolo_rect["w"]) * BLACK_YOLO_MIN_SIZE_RATIO):
+        target["reason"] = "{} black_w_small_for_yolo".format(target.get("reason", ""))
+        return target
+    if black_rect["h"] < int(float(yolo_rect["h"]) * BLACK_YOLO_MIN_SIZE_RATIO):
+        target["reason"] = "{} black_h_small_for_yolo".format(target.get("reason", ""))
+        return target
+
+    target["black_rect"] = black_rect
+    target["source"] = "black_frame_yolo_constrained"
+    target["quality"] = clamp_float(max(target.get("quality", 0.0), REFINE_MIN_QUALITY + 0.05), 0.0, 0.70)
+    target["reason"] = "{} yolo_constrained".format(target.get("reason", ""))
+    return target
+
+
+def guard_roi_before_refine(ctx, img):
+    if ctx is None:
+        return ""
+
+    width = img_width(img)
+    height = img_height(img)
+    roi = clamp_rect(ctx.get("roi"), width, height)
+    if roi is None:
+        ctx["roi"] = None
+        return ""
+
+    ctx["roi"] = roi
+    roi_area = max(1, rect_area(roi))
+    yolo_roi = recent_yolo_roi(ctx, img)
+    if yolo_roi is not None:
+        yolo_area = max(1, rect_area(yolo_roi))
+        overlap = rect_intersection_area(roi, yolo_roi)
+        if overlap <= 0 or float(roi_area) > (float(yolo_area) * ROI_HARD_MAX_YOLO_AREA_RATIO):
+            ctx["roi"] = yolo_roi
+            ctx["roi_update_frame"] = ctx["frame_count"]
+            ctx["last_rescan_reason"] = "roi_guard_yolo_reset"
+            return "roi_guard_yolo_reset"
+        return ""
+
+    image_area = max(1, width * height)
+    if float(roi_area) > (float(image_area) * ROI_HARD_MAX_IMAGE_AREA_RATIO):
+        ctx["roi"] = None
+        ctx["last_rescan_reason"] = "roi_guard_full_clear"
+        return "roi_guard_full_clear"
+
+    return ""
 
 
 def make_roi_from_refine_target(target, current_roi, width, height):
@@ -1314,57 +1685,104 @@ def make_roi_from_refine_target(target, current_roi, width, height):
     return rect_from_center(cx, cy, roi_w, roi_h, width, height)
 
 
+def constrained_black_roi_update_allowed(ctx, img, target, roi):
+    if target.get("black_rect") is None:
+        return False
+
+    yolo_roi = recent_yolo_roi(ctx, img)
+    if yolo_roi is None:
+        return False
+
+    width = img_width(img)
+    height = img_height(img)
+    yolo_rect = clamp_rect(ctx.get("last_yolo_rect"), width, height) if ctx is not None else None
+    if yolo_rect is None:
+        return False
+
+    yolo_cx, yolo_cy = rect_center(yolo_rect)
+    if not rect_contains_point(roi, yolo_cx, yolo_cy):
+        return False
+
+    if rect_intersection_area(roi, yolo_roi) <= 0:
+        return False
+
+    image_area = max(1, width * height)
+    roi_area = max(1, rect_area(roi))
+    if float(roi_area) > (float(image_area) * ROI_HARD_MAX_IMAGE_AREA_RATIO):
+        return False
+
+    return True
+
+
 def update_roi_from_refine(ctx, img, target):
     if not refine_hit(target):
+        return False
+
+    source = target.get("source", "")
+    if source != "black_white_geometry" and source != "black_frame_yolo_constrained":
         return False
 
     roi = make_roi_from_refine_target(target, ctx.get("roi"), img_width(img), img_height(img))
     if roi is None:
         return False
+    if source == "black_frame_yolo_constrained":
+        if not constrained_black_roi_update_allowed(ctx, img, target, roi):
+            return False
 
     ctx["roi"] = roi
     ctx["roi_update_frame"] = ctx["frame_count"]
     return True
 
 
-def maybe_expand_roi_with_yolo(ctx, yolo_roi):
+def maybe_expand_roi_with_yolo(ctx, yolo_roi, target=None):
     if yolo_roi is None:
-        return
+        return "yolo_no_roi"
 
-    target = ctx.get("last_target", empty_target())
+    if target is None:
+        target = ctx.get("last_target", empty_target())
     if not refine_hit(target):
         ctx["roi"] = yolo_roi
         ctx["roi_update_frame"] = ctx["frame_count"]
-        return
-
-    if target.get("quality", 0.0) > YOLO_CONFIRM_EXPAND_MAX_QUALITY:
-        return
+        return "yolo_reset_refine_miss"
 
     current_roi = ctx.get("roi")
     if current_roi is None:
-        return
+        ctx["roi"] = yolo_roi
+        ctx["roi_update_frame"] = ctx["frame_count"]
+        return "yolo_reset_no_roi"
 
     overlap = rect_intersection_area(current_roi, yolo_roi)
     contains_target = rect_contains_point(yolo_roi, target["x"], target["y"])
-    if overlap <= 0 and not contains_target:
-        return
+    current_area = max(1, rect_area(current_roi))
+    yolo_area = max(1, rect_area(yolo_roi))
+    union_area = max(1, current_area + yolo_area - overlap)
+    iou = float(overlap) / float(union_area)
+    roi_too_large = float(current_area) > (float(yolo_area) * YOLO_FORCE_RESET_MAX_AREA_RATIO)
+    yolo_cx, yolo_cy = rect_center(yolo_roi)
+    center_dx = abs(int(target["x"]) - yolo_cx) / float(max(1, yolo_roi["w"]))
+    center_dy = abs(int(target["y"]) - yolo_cy) / float(max(1, yolo_roi["h"]))
+    far_from_yolo = (center_dx > YOLO_FORCE_RESET_CENTER_RATIO) or (center_dy > YOLO_FORCE_RESET_CENTER_RATIO)
 
-    width = CAPTURE_WIDTH
-    height = CAPTURE_HEIGHT
-    merged = clamp_rect(rect_union(current_roi, yolo_roi), width, height)
-    if merged is None:
-        return
+    if (not contains_target) or (overlap <= 0) or (iou < YOLO_FORCE_RESET_MIN_IOU) or roi_too_large or far_from_yolo:
+        ctx["roi"] = yolo_roi
+        ctx["roi_update_frame"] = ctx["frame_count"]
+        return "yolo_force_reset"
 
-    max_w = min(width, max(current_roi["w"] * 2, ROI_TRACK_MIN_W))
-    max_h = min(height, max(current_roi["h"] * 2, ROI_TRACK_MIN_H))
-    if merged["w"] > max_w or merged["h"] > max_h:
-        return
+    if target.get("quality", 0.0) > YOLO_CONFIRM_EXPAND_MAX_QUALITY:
+        return "yolo_keep_refine"
 
-    ctx["roi"] = merged
-    ctx["roi_update_frame"] = ctx["frame_count"]
+    return "yolo_keep_refine"
 
 
-def run_yolo_scan(ctx, img, apply_roi=True):
+def yolo_reset_reason(reason):
+    return (
+        reason == "yolo_force_reset"
+        or reason == "yolo_reset_refine_miss"
+        or reason == "yolo_reset_no_roi"
+    )
+
+
+def run_yolo_scan(ctx, img, apply_roi=True, target=None):
     ctx["yolo_frames"] += 1
     ctx["last_yolo_frame"] = ctx["frame_count"]
     objects = ctx["detector"].detect(img, conf_th=CONF_THRESHOLD, iou_th=IOU_THRESHOLD)
@@ -1374,6 +1792,7 @@ def run_yolo_scan(ctx, img, apply_roi=True):
     best, raw_count, candidate_count = select_best_object(objects)
     if best is None:
         ctx["yolo_miss"] += 1
+        ctx["last_yolo_rect"] = None
         ctx["last_yolo_seed_target"] = empty_uart_target()
         ctx["last_rescan_reason"] = "yolo_miss raw={} cand={}".format(raw_count, candidate_count)
         return False
@@ -1384,6 +1803,7 @@ def run_yolo_scan(ctx, img, apply_roi=True):
     roi = make_roi_from_rect(rect, width, height)
     if roi is None:
         ctx["yolo_miss"] += 1
+        ctx["last_yolo_rect"] = None
         ctx["last_yolo_seed_target"] = empty_uart_target()
         ctx["last_rescan_reason"] = "bad_yolo_rect"
         return False
@@ -1397,8 +1817,7 @@ def run_yolo_scan(ctx, img, apply_roi=True):
         ctx["refine_miss"] = 0
         ctx["last_rescan_reason"] = "yolo_hit_seed"
     else:
-        maybe_expand_roi_with_yolo(ctx, roi)
-        ctx["last_rescan_reason"] = "yolo_hit_confirm"
+        ctx["last_rescan_reason"] = maybe_expand_roi_with_yolo(ctx, roi, target)
     return True
 
 
@@ -1505,8 +1924,10 @@ def draw_overlay(ctx, img, state):
         draw_labeled_rect(img, ctx.get("roi"), COLOR_YELLOW, "ROI")
         black_rect = target.get("black_rect")
         white_rect = target.get("white_rect")
+        laser_gate = ctx.get("laser_gate")
         draw_rect_dict(img, black_rect, image.COLOR_WHITE, thickness=2)
         draw_rect_dict(img, white_rect, COLOR_GREEN, thickness=2)
+        draw_rect_dict(img, laser_gate, COLOR_BLUE, thickness=2)
         if black_rect is not None:
             black_cx, black_cy = geometry_center(black_rect)
             draw_cross(img, black_cx, black_cy, image.COLOR_WHITE, size=8, thickness=2)
@@ -1539,11 +1960,12 @@ def draw_overlay(ctx, img, state):
                     target["quality"],
                     target["source"],
                 ),
-                "L{} {},{} Q{:.2f}".format(
+                "L{} {},{} Q{:.2f} {}".format(
                     laser["valid"],
                     laser["x"],
                     laser["y"],
                     laser["quality"],
+                    laser.get("state", ctx.get("laser_state", LASER_STATE_NO_TARGET)),
                 ),
                 "P{} d{},{}".format(
                     pair["valid"],
@@ -1571,9 +1993,19 @@ def print_status(ctx, state):
         roi_text = "none"
     else:
         roi_text = "{},{},{},{}".format(roi["x"], roi["y"], roi["w"], roi["h"])
+    laser_gate = ctx.get("laser_gate")
+    if laser_gate is None:
+        laser_gate_text = "none"
+    else:
+        laser_gate_text = "{},{},{},{}".format(
+            laser_gate["x"],
+            laser_gate["y"],
+            laser_gate["w"],
+            laser_gate["h"],
+        )
 
     print(
-        "state={} fps={:.1f} frame={} tx_seq={} tx_pair={} tx_empty={} tx_seed={} yolo={}/{} miss={} roi={} target_valid={} target_raw={},{} target_proto={},{} quality={:.2f} refine={}/{} miss={}/{} rescan={} source={} reason={} laser_valid={} laser_raw={},{} laser_proto={},{} laser_q={:.2f} laser_area={} laser_source={} laser_reason={} pair={} dx={} dy={}".format(
+        "state={} fps={:.1f} frame={} tx_seq={} tx_pair={} tx_empty={} tx_seed={} yolo={}/{} miss={} roi={} target_valid={} target_raw={},{} target_proto={},{} quality={:.2f} refine={}/{} miss={}/{} rescan={} source={} reason={} laser_valid={} laser_raw={},{} laser_proto={},{} laser_q={:.2f} laser_area={} laser_state={} laser_gate={} laser_gate_source={} laser_source={} laser_reason={} pair={} dx={} dy={}".format(
             state,
             ctx["fps"],
             ctx["frame_count"],
@@ -1605,6 +2037,9 @@ def print_status(ctx, state):
             pair["laser_y"],
             laser["quality"],
             laser["area"],
+            laser.get("state", ctx.get("laser_state", LASER_STATE_NO_TARGET)),
+            laser_gate_text,
+            laser.get("gate_source", ctx.get("laser_gate_source", "none")),
             laser["source"],
             laser["reason"],
             pair["valid"],
@@ -1633,7 +2068,7 @@ def main():
                 update_frame_stats(ctx)
                 ctx["warmup_left"] -= 1
                 ctx["last_target"] = empty_target()
-                ctx["last_laser"] = empty_laser()
+                reset_laser_context(ctx, LASER_STATE_NO_TARGET, "warmup")
                 seq = send_empty(ctx, seq, "warmup")
                 draw_overlay(ctx, current_img, state)
                 print_status(ctx, state)
@@ -1653,12 +2088,12 @@ def main():
                 update_frame_stats(ctx)
                 if run_yolo_scan(ctx, current_img):
                     ctx["last_target"] = empty_target()
-                    ctx["last_laser"] = empty_laser()
+                    reset_laser_context(ctx, LASER_STATE_NO_TARGET, "yolo_seed_wait_refine")
                     seq = send_empty(ctx, seq, "yolo_seed_wait_refine")
                     state = enter_state(ctx, state, STATE_ROI_TRACK, "yolo_hit")
                 else:
                     ctx["last_target"] = empty_target()
-                    ctx["last_laser"] = empty_laser()
+                    reset_laser_context(ctx, LASER_STATE_NO_TARGET, "full_scan_miss")
                     seq = send_empty(ctx, seq, "full_scan_miss")
                 draw_overlay(ctx, current_img, state)
                 print_status(ctx, state)
@@ -1675,25 +2110,47 @@ def main():
                     continue
                 update_frame_stats(ctx)
 
-                target = refine_roi(current_img, ctx.get("roi"))
-                ctx["last_target"] = target
-                update_refine_stats(ctx, target)
-                target_ok = refine_hit(target)
-                if target_ok:
-                    ctx["last_laser"] = detect_laser(current_img, ctx, target)
-                    update_roi_from_refine(ctx, current_img, target)
-                    seq = send_uart_pair(ctx, seq, make_uart_pair_from_refine(target, ctx["last_laser"]), "refine")
+                guard_reason = guard_roi_before_refine(ctx, current_img)
+                if guard_reason:
+                    refine_target = empty_target()
+                    refine_target["reason"] = guard_reason
                 else:
-                    ctx["last_laser"] = empty_laser()
-                    seq = send_empty(ctx, seq, "refine_miss")
+                    refine_target = refine_roi(current_img, ctx.get("roi"))
+                    refine_target = promote_black_frame_with_yolo(ctx, current_img, refine_target)
+                update_refine_stats(ctx, refine_target)
+                refine_ok = refine_hit(refine_target)
 
                 yolo_needed = rescan_due(ctx)
-                if not target_ok and ctx["refine_miss"] > 0:
-                    ctx["last_rescan_reason"] = "refine_miss_{}".format(ctx["refine_miss"])
-                    yolo_needed = True
+                if not refine_ok and ctx["refine_miss"] > 0:
+                    if refine_target.get("source", "") == "black_frame_fallback" and recent_yolo_roi(ctx, current_img) is not None:
+                        if not yolo_needed:
+                            ctx["last_rescan_reason"] = "black_fallback_yolo_hold"
+                    else:
+                        ctx["last_rescan_reason"] = "refine_miss_{}".format(ctx["refine_miss"])
+                        yolo_needed = True
 
                 if yolo_needed:
-                    run_yolo_scan(ctx, current_img, apply_roi=(not target_ok))
+                    yolo_hit = run_yolo_scan(ctx, current_img, apply_roi=(not refine_ok), target=refine_target)
+                    if refine_ok and yolo_hit and yolo_reset_reason(ctx.get("last_rescan_reason", "")):
+                        refine_target = empty_target()
+                        refine_target["reason"] = ctx.get("last_rescan_reason", "yolo_reset")
+                        refine_ok = False
+
+                target = refine_target
+                target_ok = refine_ok
+                if not target_ok:
+                    target = make_target_from_yolo(ctx, current_img, "refine_miss_yolo_fallback")
+                    target_ok = refine_hit(target)
+
+                ctx["last_target"] = target
+                if target_ok:
+                    ctx["last_laser"] = detect_laser(current_img, ctx, target)
+                    if target.get("source", "") != "yolo_fallback":
+                        update_roi_from_refine(ctx, current_img, target)
+                    seq = send_uart_pair(ctx, seq, make_uart_pair_from_refine(target, ctx["last_laser"]), target.get("source", "refine"))
+                else:
+                    reset_laser_context(ctx, LASER_STATE_NO_TARGET, "refine_miss")
+                    seq = send_empty(ctx, seq, "refine_miss")
 
                 if not target_ok and ctx["refine_miss"] >= REFINE_MAX_MISS_FRAMES:
                     state = enter_state(ctx, state, STATE_ROI_LOST, target["reason"])

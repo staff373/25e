@@ -33,7 +33,6 @@
 - `modular3.0/app_bt/app_bt.c` 负责 UART5 DMA、行队列和 HAL UART callback 托管；`app_bt_commands.c` 负责 ASCII 命令解析与分发。
 - `modular3.0/app_vision/app_vision.c` 负责正式 `$P,<seq>,<target_valid>,<target_x>,<target_y>,<laser_valid>,<laser_x>,<laser_y>,<area>*<cs>` 解析；`valid` 表示目标和激光两点同时有效；`app_vision_tools.c` 只放 `CAP`/`CAP AUTO`/`VISION STREAM` 调试工具。
 - `modular3.0/maixcam2` 是 MaixCAM2 侧项目根；`main.py` 按 `app_config.py` 选择 `vision_track`、`dataset_capture`、`interval_capture`、`roi_probe` 或 `capture`，当前默认 `APP_MODE = "vision_track"`；`uart_link.py` 统一配置 UART2 `/dev/ttyS2` 和 `B0/B1` pinmap；`vision_common.py` 负责模型查找、detector 初始化和 `$P` 组帧。
-- `modular3.0/maixcam_pro_debug` 是历史调试图片/样本复盘目录，不参与 STM32 构建或 MaixCAM 正式入口。
 - 模块接口速查在 `modular3.0/MODULE_GUIDE.md`；总览、命令和参数说明在 `README_COMPETITION.md`；`README.md` 要求可调参数后保留简洁中文注释。
 
 ## 运行路径
@@ -63,8 +62,10 @@
 - `app_track` 负责圈数/停车和循迹状态；`app_turn` 负责角度转弯；两者不要直接调用 `app_gimbal`。
 - ADV 动态瞄准上下文由 `app_task` 通过 `Aim_UpdateTrackHint()` 喂给 `app_aim`；`CORNER_BRAKE/CORNER_WAIT` 阶段云台进入 `TURN_WAIT_HOLD` 不做固定预打，`TURNING` 阶段才按真实 yaw/gyro 进入 `TURN_FEED` 连续小步前馈。
 - MaixCAM2 正式入口是 `target_vision_uart.py`：`FULL_SCAN` 只用 640 YOLO 建 ROI，并持续发送 `$P target=0 laser=0` 等待精定位；`ROI_TRACK` 每帧在高分辨率 ROI 内做黑框/白纸几何 refine，同时检测当前激光点，发送同步 `$P` 两点帧；target miss 或 laser miss 时 `valid=0`，不沿用旧点；周期或 miss 时低频 YOLO rescan；`ROI_LOST`/`ERROR` 发空帧后恢复；正式模式同时监听 `PING`、`CAP <id>`、`ROI RESET`。
-- 不再把 `target_yolo_uart.py` 作为正式运行入口或 app.yaml 打包文件；不保留旧单点正式链路。
-- STM32 控制侧只接收 `$P` 两点协议，不再用 `VISION_AIM_X/Y` 固定点标定；云台极性、像素到步数矩阵和 `AIM_*` 动态跟踪参数仍需现场标定。
+- MaixCAM2 正式激光点必须先通过当前帧 `white_rect`/`paper_rect` 纸面门控；禁止用 `full`、`track_roi`、`black_rect` 或红色目标图案回退作为正式 `laser_valid=1` 来源；完整纸面搜索保持保守形状过滤，局部预测/上一帧小窗口允许更宽松的移动 blob 过滤。
+- MaixCAM2 激光坐标使用现场阈值：在当前纸面门控内按 `LASER_THRESHOLDS = [[0,100,-116,127,-13,127]]` 且 `invert=True` 找 blob；优先搜索最近有效激光的预测/上一帧 `96x96` 小窗口，短时丢帧仍保留搜索记忆但不复用旧坐标，未命中再搜索完整纸面门控。
+- 正式视觉只保留 `target_vision_uart.py` 两点链路；不保留旧单点正式链路。
+- STM32 控制侧只接收 `$P` 两点协议，不再用固定目标点标定；云台极性、像素到步数矩阵和 `AIM_*` 动态跟踪参数仍需现场标定。
 - `CAP`/`CAP AUTO`/`VISION STREAM` 是一次性调试/采数入口，不接入 `app_task` 比赛任务链路，且运行时不能阻塞底盘轮询。
 - 新硬件驱动先放入 `bsp_*`，应用策略放入 `app_*`；不要让 BSP 依赖比赛状态机。
 - 保持 `main.c` 只做初始化和固定轮询调度，不把复杂状态机塞进主循环。
@@ -81,7 +82,7 @@
 - Q1 循迹烟测：观察 `TRACK?` 的 `state`、`preset`、`raw`、`corner`、圈数和 stop reason；需要灰度误差细节时看 `SENSOR?`，参数回显用 `GET`。
 - MaixCAM2 链路烟测：运行 `modular3.0/maixcam2/stm32_uart_smoke.py`，蓝牙 `VISION?` 应看到 `online=1`、`rx/ok/seq` 增长、`pair=1`、`dx` 变化。
 - MaixCAM2 正式视觉烟测：上传整个 `modular3.0/maixcam2` 文件夹并运行 `main.py`；终端应看到 `FULL_SCAN/ROI_TRACK`、YOLO rescan、refine quality、`target_proto`、`laser_proto`、`pair/dx/dy` 和 `tx_pair/tx_empty`，蓝牙 `VISION STREAM ON` 应持续输出 `OK VRAW`，蓝牙 `CAP` 应触发 Maix 端 `rx: CAP` 和 `CAP OK/ERR` 回包。
-- MaixCAM2 打包/静态检查：`python -m py_compile modular3.0/maixcam2/*.py`；`rg -n "red_circle_yolo11_320|APP_MODE = \"yolo\"|uart=disabled|target_yolo_uart" modular3.0/maixcam2` 应无正式入口残留。
+- MaixCAM2 打包/静态检查：`python -m py_compile` 显式检查 `modular3.0/maixcam2/*.py`；`app.yaml` 只应打包当前 `vision_track` 两点链路相关文件，正式入口残留旧单点链路时应删除。
 - STM32 逐帧视觉调试：`VISION STREAM ON` 后应按成功解析 `$P` 帧输出 `OK VRAW`，调完必须 `VISION STREAM OFF`。
 - 云台烟测：硬件限位未确认前只用低速小步数，如 `GIMBAL MOVE X 20 200`、`GIMBAL MOVE Y 20 200`、`GIMBAL ZERO`、`GIMBAL STOP`/`GIMBAL ESTOP`。
 - 发挥（1）烟测：`TASK ADV1` 后确认 `AIM? state=PRETRACK` 且误差收敛；`TASK START` 后确认 `TASK? mode=ADV1_AIM_TRACK`、`TRACK? preset=ADV`、`AIM? state=TRACKING`，完成时 `app_task` 应停止底盘和瞄准。

@@ -9,10 +9,10 @@
 #define GIMBAL_MAX_COMMAND_SPEED_SPS    (4000.0f)
 #define GIMBAL_DEFAULT_ACCEL_SPS2       (6000.0f)
 #define GIMBAL_MAX_RELATIVE_STEPS       (2000L)
-#define GIMBAL_DEFAULT_CAL_A            (-1.07f)
-#define GIMBAL_DEFAULT_CAL_B            (-0.05f)
-#define GIMBAL_DEFAULT_CAL_C            (-0.04f)
-#define GIMBAL_DEFAULT_CAL_D            (-0.91f)
+#define GIMBAL_DEFAULT_CAL_A            (-1.374f)
+#define GIMBAL_DEFAULT_CAL_B            (0.015f)
+#define GIMBAL_DEFAULT_CAL_C            (-0.056f)
+#define GIMBAL_DEFAULT_CAL_D            (-0.756f)
 
 typedef enum
 {

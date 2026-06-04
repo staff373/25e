@@ -1,7 +1,7 @@
 id: aa
 name: Vision Track MaixCAM2
 name[zh]: 视觉跟踪 MaixCAM2
-version: 1.0.7
+version: 1.0.12
 author: local
 desc: MaixCAM2 ROI refine UART2 runtime for STM32F407.
 desc[zh]: 面向 STM32F407 的 MaixCAM2 ROI 精定位 UART2 运行程序。
@@ -20,7 +20,6 @@ files:
   - roi_probe.py
   - stm32_uart_smoke.py
   - target_vision_uart.py
-  - target_yolo_uart.py
   - target_yolo.mud
   - uart_link.py
   - vision_common.py

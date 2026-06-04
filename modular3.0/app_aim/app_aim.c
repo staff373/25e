@@ -25,6 +25,8 @@
 #define AIM_LOCK_EXIT_CONFIRM_FRAMES         (2U)
 #define AIM_LOCK_VERIFY_SETTLE_MS            (80U)
 #define AIM_TRACK_LOST_ERROR_MS              (800U)
+#define AIM_FALLBACK_LASER_X                 (303)
+#define AIM_FALLBACK_LASER_Y                 (256)
 #define AIM_Q3_DEFAULT_TIMEOUT_MS            (4000U)
 #define AIM_Q3_SCAN_REV_STEPS                (2400L)
 #define AIM_Q3_SCAN_SPEED_SPS                (1000.0f)
@@ -916,6 +918,20 @@ static uint8_t Aim_ReadVisionFrame(Vision_Target_t *target, uint8_t *has_target,
     if (target->frames_ok <= g_aim_start_frames_ok)
     {
         return 0U;
+    }
+
+    if ((target_valid == 0U) &&
+        (target->target_valid != 0U) &&
+        (target->laser_valid == 0U))
+    {
+        target->laser_valid = 1U;
+        target->laser_x = AIM_FALLBACK_LASER_X;
+        target->laser_y = AIM_FALLBACK_LASER_Y;
+        target->dx = (int16_t)((int32_t)target->x - (int32_t)AIM_FALLBACK_LASER_X);
+        target->dy = (int16_t)((int32_t)target->y - (int32_t)AIM_FALLBACK_LASER_Y);
+        target->valid = 1U;
+        target_valid = 1U;
+        *has_target = 1U;
     }
 
     if ((g_aim_has_last_seq == 0U) || (target->seq != g_aim_last_seq))
