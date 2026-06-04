@@ -61,9 +61,11 @@
 - 新视觉协议解析归 `app_vision`；正式瞄准策略归 `app_aim`；云台运动语义归 `app_gimbal`。
 - `app_track` 负责圈数/停车和循迹状态；`app_turn` 负责角度转弯；两者不要直接调用 `app_gimbal`。
 - ADV 动态瞄准上下文由 `app_task` 通过 `Aim_UpdateTrackHint()` 喂给 `app_aim`；`CORNER_BRAKE/CORNER_WAIT` 阶段云台进入 `TURN_WAIT_HOLD` 不做固定预打，`TURNING` 阶段才按真实 yaw/gyro 进入 `TURN_FEED` 连续小步前馈。
-- MaixCAM2 正式入口是 `target_vision_uart.py`：`FULL_SCAN` 只用 640 YOLO 建 ROI，并持续发送 `$P target=0 laser=0` 等待精定位；`ROI_TRACK` 每帧在高分辨率 ROI 内做黑框/白纸几何 refine，同时检测当前激光点，发送同步 `$P` 两点帧；target miss 或 laser miss 时 `valid=0`，不沿用旧点；周期或 miss 时低频 YOLO rescan；`ROI_LOST`/`ERROR` 发空帧后恢复；正式模式同时监听 `PING`、`CAP <id>`、`ROI RESET`。
-- MaixCAM2 正式激光点必须先通过当前帧 `white_rect`/`paper_rect` 纸面门控；禁止用 `full`、`track_roi`、`black_rect` 或红色目标图案回退作为正式 `laser_valid=1` 来源；完整纸面搜索保持保守形状过滤，局部预测/上一帧小窗口允许更宽松的移动 blob 过滤。
-- MaixCAM2 激光坐标使用现场阈值：在当前纸面门控内按 `LASER_THRESHOLDS = [[0,100,-116,127,-13,127]]` 且 `invert=True` 找 blob；优先搜索最近有效激光的预测/上一帧 `96x96` 小窗口，短时丢帧仍保留搜索记忆但不复用旧坐标，未命中再搜索完整纸面门控。
+- MaixCAM2 正式入口是 `target_vision_uart.py`：`FULL_SCAN` 只用 640 YOLO 建 ROI，并持续发送 `$P target=0 laser=0` 等待精定位；`ROI_TRACK` 每帧在高分辨率 ROI 内做黑框 refine，白底/白纸检测已移除，纸面门控由黑框内缩得到的 `paper_rect` 提供，同时检测当前激光点，发送同步 `$P` 两点帧；target miss 或 laser miss 时 `valid=0`，不沿用旧点；周期或 miss 时低频 YOLO rescan；`ROI_LOST`/`ERROR` 发空帧后恢复；正式模式同时监听 `PING`、`CAP <id>`、`ROI RESET`。
+- MaixCAM2 当前视觉优先任务：YOLO 只做红圆粗定位和 ROI seed；`ROI_TRACK` 先用当前 ROI 和 YOLO 扩大区的 union 搜索空心黑框，黑框候选必须通过边缘黑像素和内部非黑的空心校验；红圆中心按赛题几何关系等效为黑框中心，正式 `target_x/y` 优先使用可信黑框四边形对角线交点，角点不可信时退回 bbox 中心，不用空心黑框 blob 质心。
+- MaixCAM2 后续待完成：如果四边形中心在大角度近景仍有系统偏差，再做透视校正，用靶纸标准中心反投影回图像坐标。
+- MaixCAM2 正式激光点必须先通过当前帧 `paper_rect` 纸面门控；禁止用 `full`、`track_roi`、`black_rect` 或红色目标图案回退作为正式 `laser_valid=1` 来源；完整纸面搜索保持保守形状过滤，局部预测/上一帧小窗口允许更宽松的移动 blob 过滤。
+- MaixCAM2 激光坐标使用现场阈值：在当前纸面门控内按 `LASER_THRESHOLDS = [[0,100,-128,127,-19,127]]` 且 `invert=True` 找 blob；优先搜索最近有效激光的预测/上一帧 `96x96` 小窗口，短时丢帧仍保留搜索记忆但不复用旧坐标，未命中再搜索完整纸面门控；激光候选按紧凑度、圆度、适中像素量和局部预测接近度评分，不再按最大面积选择。
 - 正式视觉只保留 `target_vision_uart.py` 两点链路；不保留旧单点正式链路。
 - STM32 控制侧只接收 `$P` 两点协议，不再用固定目标点标定；云台极性、像素到步数矩阵和 `AIM_*` 动态跟踪参数仍需现场标定。
 - `CAP`/`CAP AUTO`/`VISION STREAM` 是一次性调试/采数入口，不接入 `app_task` 比赛任务链路，且运行时不能阻塞底盘轮询。

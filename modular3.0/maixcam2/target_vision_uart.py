@@ -19,60 +19,49 @@ CONF_THRESHOLD = 0.15
 IOU_THRESHOLD = 0.45
 MIN_YOLO_AREA = 16
 
-ROI_PADDING_SCALE = 0.35
+ROI_PADDING_SCALE = 0.50
 ROI_MIN_PADDING = 24
 ROI_MIN_SIZE = 24
-ROI_RESCAN_INTERVAL_FRAMES = 3
+ROI_RESCAN_INTERVAL_FRAMES = 8  # Lower YOLO rate; tune back to 3 or 5 if refine loses lock.
 REFINE_MAX_MISS_FRAMES = 3
 REFINE_MIN_QUALITY = 0.40
 
 ROI_TRACK_MIN_W = 160
 ROI_TRACK_MIN_H = 120
-ROI_GEOMETRY_SCALE = 1.25
 ROI_FALLBACK_SCALE = 1.55
-ROI_HARD_MAX_YOLO_AREA_RATIO = 2.5
-ROI_HARD_MAX_IMAGE_AREA_RATIO = 0.35
 YOLO_CONFIRM_EXPAND_MAX_QUALITY = 0.65
-YOLO_FORCE_RESET_MIN_IOU = 0.08
-YOLO_FORCE_RESET_CENTER_RATIO = 0.70
-YOLO_FORCE_RESET_MAX_AREA_RATIO = 3.0
-YOLO_FALLBACK_KEEP_FRAMES = 12
-BLACK_YOLO_CENTER_MAX_RATIO = 0.55
-BLACK_YOLO_MIN_AREA_RATIO = 0.50
-BLACK_YOLO_MAX_AREA_RATIO = 18.0
-BLACK_YOLO_MIN_SIZE_RATIO = 0.75
-GEOMETRY_GAIN_X = 1.0
-GEOMETRY_GAIN_Y = 1.0
-GEOMETRY_OFFSET_X = 0
-GEOMETRY_OFFSET_Y = 0
+BLACK_YOLO_SEARCH_SCALE_X = 2.60
+BLACK_YOLO_SEARCH_SCALE_Y = 2.30
 
-BLACK_THRESHOLDS = [[0, 45, -20, 20, -20, 20]]
-WHITE_THRESHOLDS = [[45, 100, -20, 20, -50, 20]]
+BLACK_THRESHOLDS = [[0, 51, -65, 8, -16, 5]]
 LASER_THRESHOLDS = [
-    [0, 100, -116, 127, -13, 127],
+    [0, 100, -128, 127, -19, 127],
 ]
 LASER_INVERT = True
 
 BLACK_BLOB_PIXELS_THRESHOLD = 30
 BLACK_BLOB_AREA_THRESHOLD = 80
 BLACK_MERGE_MARGIN = 14
-WHITE_BLOB_PIXELS_THRESHOLD = 30
-WHITE_BLOB_AREA_THRESHOLD = 80
-WHITE_MERGE_MARGIN = 8
+BLACK_FRAME_MIN_IMAGE_AREA_RATIO = 0.012
+BLACK_FRAME_MAX_IMAGE_AREA_RATIO = 0.100
+BLACK_HOLLOW_MIN_EDGE_RATIO = 0.035
+BLACK_HOLLOW_INNER_MAX_RATIO = 0.26
+BLACK_HOLLOW_MIN_EDGES = 3
 LASER_BLOB_PIXELS_THRESHOLD = 2
 LASER_BLOB_AREA_THRESHOLD = 8
 LASER_MERGE_MARGIN = 2
 LASER_TRACK_ROI_SIZE = 96
 LASER_TRACK_KEEP_FRAMES = 10
 LASER_TRACK_PREDICT_GAIN = 1.0
-LASER_TRACK_MAX_SIDE = 96
-LASER_TRACK_MAX_AREA_RATIO = 0.35
-LASER_TRACK_MAX_ASPECT = 8.0
-LASER_TRACK_MIN_COMPACT = 0.05
+LASER_TRACK_MAX_SIDE = 48
+LASER_TRACK_MAX_AREA_RATIO = 0.12
+LASER_TRACK_MAX_ASPECT = 3.20
+LASER_TRACK_MIN_COMPACT = 0.12
 LASER_MAX_SIDE = 40
 LASER_MAX_AREA_RATIO = 0.04
-LASER_MAX_ASPECT = 2.40
-LASER_MIN_COMPACT = 0.20
+LASER_MAX_ASPECT = 2.20
+LASER_MIN_COMPACT = 0.22
+LASER_SCORE_TARGET_PIXELS = 18
 LASER_PAPER_INSET_PX = 0
 LASER_GATE_MIN_W = 12
 LASER_GATE_MIN_H = 12
@@ -113,7 +102,6 @@ g_serial = None
 COLOR_YELLOW = getattr(image, "COLOR_YELLOW", image.COLOR_WHITE)
 COLOR_BLUE = getattr(image, "COLOR_BLUE", image.COLOR_WHITE)
 COLOR_BLACK = getattr(image, "COLOR_BLACK", image.COLOR_WHITE)
-COLOR_GREEN = getattr(image, "COLOR_GREEN", image.COLOR_WHITE)
 
 
 def now_ms():
@@ -467,24 +455,20 @@ def rect_corners(rect):
     return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
 
 
-def quad_center(quad, fallback_rect=None):
-    if quad is None or len(quad) < 4:
-        if fallback_rect is not None:
-            return rect_center(fallback_rect)
-        return 0, 0
-
+def average_points_center(points, fallback_rect=None):
     sum_x = 0.0
     sum_y = 0.0
     count = 0
-    for point in quad:
-        try:
-            x = point[0]
-            y = point[1]
-        except Exception:
-            continue
-        sum_x += float(x)
-        sum_y += float(y)
-        count += 1
+    if points is not None:
+        for point in points:
+            try:
+                x = point[0]
+                y = point[1]
+            except Exception:
+                continue
+            sum_x += float(x)
+            sum_y += float(y)
+            count += 1
 
     if count <= 0:
         if fallback_rect is not None:
@@ -492,6 +476,123 @@ def quad_center(quad, fallback_rect=None):
         return 0, 0
 
     return int(sum_x / float(count)), int(sum_y / float(count))
+
+
+def normalized_quad_points(quad):
+    points = []
+    if quad is None:
+        return points
+
+    for point in quad:
+        try:
+            points.append((float(point[0]), float(point[1])))
+        except Exception:
+            continue
+        if len(points) >= 4:
+            break
+    return points
+
+
+def ordered_quad_points(points):
+    if points is None or len(points) < 4:
+        return None
+
+    top_left = min(points, key=lambda p: p[0] + p[1])
+    bottom_right = max(points, key=lambda p: p[0] + p[1])
+    top_right = max(points, key=lambda p: p[0] - p[1])
+    bottom_left = min(points, key=lambda p: p[0] - p[1])
+
+    ordered = [top_left, top_right, bottom_right, bottom_left]
+    if len(set(ordered)) < 4:
+        ordered = sorted(points, key=lambda p: p[1])
+        top = sorted(ordered[:2], key=lambda p: p[0])
+        bottom = sorted(ordered[2:4], key=lambda p: p[0])
+        ordered = [top[0], top[1], bottom[1], bottom[0]]
+
+    return ordered
+
+
+def line_intersection(a, b, c, d):
+    x1, y1 = a
+    x2, y2 = b
+    x3, y3 = c
+    x4, y4 = d
+    denom = ((x1 - x2) * (y3 - y4)) - ((y1 - y2) * (x3 - x4))
+    if abs(denom) < 0.000001:
+        return None
+
+    det_ab = (x1 * y2) - (y1 * x2)
+    det_cd = (x3 * y4) - (y3 * x4)
+    px = ((det_ab * (x3 - x4)) - ((x1 - x2) * det_cd)) / denom
+    py = ((det_ab * (y3 - y4)) - ((y1 - y2) * det_cd)) / denom
+    return px, py
+
+
+def point_reasonably_inside_rect(point, rect):
+    if point is None or rect is None:
+        return True
+
+    x, y = point
+    margin_x = max(4.0, float(rect["w"]) * 0.20)
+    margin_y = max(4.0, float(rect["h"]) * 0.20)
+    return (
+        x >= (float(rect["x"]) - margin_x)
+        and x <= (float(rect["x"] + rect["w"]) + margin_x)
+        and y >= (float(rect["y"]) - margin_y)
+        and y <= (float(rect["y"] + rect["h"]) + margin_y)
+    )
+
+
+def quad_center(quad, fallback_rect=None):
+    points = normalized_quad_points(quad)
+    if len(points) < 4:
+        return average_points_center(points, fallback_rect)
+
+    ordered = ordered_quad_points(points)
+    if ordered is not None:
+        center = line_intersection(ordered[0], ordered[2], ordered[1], ordered[3])
+        if center is not None and point_reasonably_inside_rect(center, fallback_rect):
+            return int(center[0]), int(center[1])
+
+    return average_points_center(points, fallback_rect)
+
+
+def trusted_quad_center_for_rect(rect):
+    if rect is None:
+        return None
+
+    points = normalized_quad_points(rect.get("quad"))
+    if len(points) < 4:
+        return None
+
+    ordered = ordered_quad_points(points)
+    if ordered is None:
+        return None
+
+    center = line_intersection(ordered[0], ordered[2], ordered[1], ordered[3])
+    if center is None or not point_reasonably_inside_rect(center, rect):
+        return None
+
+    bbox_cx, bbox_cy = rect_center(rect)
+    max_dx = max(6.0, float(rect["w"]) * 0.22)
+    max_dy = max(6.0, float(rect["h"]) * 0.22)
+    if abs(center[0] - float(bbox_cx)) > max_dx or abs(center[1] - float(bbox_cy)) > max_dy:
+        return None
+
+    return int(center[0]), int(center[1])
+
+
+def target_center_from_black_rect(rect):
+    if rect is None:
+        return 0, 0, "none"
+
+    center = trusted_quad_center_for_rect(rect)
+    if center is not None:
+        cx, cy = center
+        return cx, cy, "quad_center"
+
+    cx, cy = rect_center(rect)
+    return cx, cy, "bbox_center"
 
 
 def geometry_center(rect):
@@ -555,6 +656,16 @@ def rect_around_point(cx, cy, width, height, img_width_value, img_height_value):
     return {"x": x0, "y": y0, "w": width, "h": height}
 
 
+def rect_from_scaled_rect(rect, scale_x, scale_y, img_width_value, img_height_value):
+    if rect is None:
+        return None
+
+    cx, cy = rect_center(rect)
+    width = int(float(rect["w"]) * float(scale_x))
+    height = int(float(rect["h"]) * float(scale_y))
+    return rect_around_point(cx, cy, width, height, img_width_value, img_height_value)
+
+
 def rect_union(a, b):
     if a is None:
         return b
@@ -614,6 +725,24 @@ def inset_rect(rect, x_ratio, y_ratio):
     return {
         "x": rect["x"] + x_inset,
         "y": rect["y"] + y_inset,
+        "w": w,
+        "h": h,
+    }
+
+
+def inset_rect_by_px(rect, inset_px):
+    if rect is None:
+        return None
+
+    inset = max(0, int(inset_px))
+    w = rect["w"] - (2 * inset)
+    h = rect["h"] - (2 * inset)
+    if w <= 0 or h <= 0:
+        return None
+
+    return {
+        "x": rect["x"] + inset,
+        "y": rect["y"] + inset,
         "w": w,
         "h": h,
     }
@@ -775,6 +904,24 @@ def make_roi_from_rect(rect, width, height):
     return roi
 
 
+def make_black_search_roi(roi, yolo_rect, width, height):
+    search_roi = clamp_rect(roi, width, height)
+    yolo_search = rect_from_scaled_rect(
+        yolo_rect,
+        BLACK_YOLO_SEARCH_SCALE_X,
+        BLACK_YOLO_SEARCH_SCALE_Y,
+        width,
+        height,
+    )
+    if yolo_search is not None:
+        search_roi = rect_union(search_roi, yolo_search)
+
+    search_roi = clamp_rect(search_roi, width, height)
+    if search_roi is None or search_roi["w"] < ROI_MIN_SIZE or search_roi["h"] < ROI_MIN_SIZE:
+        return None
+    return search_roi
+
+
 def empty_target():
     return {
         "valid": 0,
@@ -785,7 +932,6 @@ def empty_target():
         "reason": "",
         "black_rect": None,
         "paper_rect": None,
-        "white_rect": None,
     }
 
 
@@ -873,6 +1019,129 @@ def black_frame_score(rect, roi):
     return (0.45 * size_score) + (0.35 * aspect_score) + (0.20 * center_score)
 
 
+def black_frame_image_area_reason(rect, width, height):
+    frame_area = max(1, int(width) * int(height))
+    ratio = float(rect_area(rect)) / float(frame_area)
+    if ratio < BLACK_FRAME_MIN_IMAGE_AREA_RATIO:
+        return "black_frame_image_area_small"
+    if ratio > BLACK_FRAME_MAX_IMAGE_AREA_RATIO:
+        return "black_frame_image_area_large"
+    return ""
+
+
+def black_pixel_ratio_in_roi(img, roi, width, height):
+    roi = clamp_rect(roi, width, height)
+    if roi is None or rect_area(roi) <= 0:
+        return 0.0, ""
+
+    blobs, err = safe_find_blobs(
+        img,
+        BLACK_THRESHOLDS,
+        roi=roi,
+        pixels_threshold=1,
+        area_threshold=1,
+        merge=True,
+        margin=0,
+    )
+    if err:
+        return 0.0, err
+
+    pixels = 0
+    for blob in blobs:
+        rect = blob_rect(blob, width, height)
+        pixels += blob_pixels(blob, rect)
+
+    return clamp_float(float(pixels) / float(max(1, rect_area(roi))), 0.0, 1.0), ""
+
+
+def black_hollow_score(img, rect, width, height):
+    rect = clamp_rect(rect, width, height)
+    if rect is None:
+        return -1.0, "black_hollow_no_rect"
+    if rect["w"] < 40 or rect["h"] < 30:
+        return -1.0, "black_hollow_small"
+
+    min_side = min(rect["w"], rect["h"])
+    edge = clamp(int(float(min_side) * 0.16), 5, 28)
+    if rect["w"] <= edge * 4 or rect["h"] <= edge * 4:
+        return -1.0, "black_hollow_small"
+
+    x = rect["x"]
+    y = rect["y"]
+    w = rect["w"]
+    h = rect["h"]
+    edge_rois = [
+        {"x": x, "y": y, "w": w, "h": edge},
+        {"x": x, "y": y + h - edge, "w": w, "h": edge},
+        {"x": x, "y": y, "w": edge, "h": h},
+        {"x": x + w - edge, "y": y, "w": edge, "h": h},
+    ]
+
+    ratios = []
+    for edge_roi in edge_rois:
+        ratio, err = black_pixel_ratio_in_roi(img, edge_roi, width, height)
+        if err:
+            return -1.0, "black_hollow_blob_error"
+        ratios.append(ratio)
+
+    edge_hits = 0
+    for ratio in ratios:
+        if ratio >= BLACK_HOLLOW_MIN_EDGE_RATIO:
+            edge_hits += 1
+
+    horizontal_hits = 0
+    if ratios[0] >= BLACK_HOLLOW_MIN_EDGE_RATIO:
+        horizontal_hits += 1
+    if ratios[1] >= BLACK_HOLLOW_MIN_EDGE_RATIO:
+        horizontal_hits += 1
+
+    vertical_hits = 0
+    if ratios[2] >= BLACK_HOLLOW_MIN_EDGE_RATIO:
+        vertical_hits += 1
+    if ratios[3] >= BLACK_HOLLOW_MIN_EDGE_RATIO:
+        vertical_hits += 1
+
+    if edge_hits < BLACK_HOLLOW_MIN_EDGES or horizontal_hits <= 0 or vertical_hits <= 0:
+        return -1.0, "black_hollow_edge_low"
+
+    inner = inset_rect_by_px(rect, edge * 2)
+    inner = clamp_rect(inner, width, height)
+    if inner is None or inner["w"] < 8 or inner["h"] < 8:
+        return -1.0, "black_hollow_inner_small"
+
+    inner_ratio, err = black_pixel_ratio_in_roi(img, inner, width, height)
+    if err:
+        return -1.0, "black_hollow_blob_error"
+    edge_score = clamp_float(
+        sum(ratios) / float(max(1, len(ratios) * BLACK_HOLLOW_MIN_EDGE_RATIO * 4.0)),
+        0.0,
+        1.0,
+    )
+    inner_score = clamp_float(1.0 - (inner_ratio / BLACK_HOLLOW_INNER_MAX_RATIO), 0.0, 1.0)
+    hit_score = clamp_float(float(edge_hits) / 4.0, 0.0, 1.0)
+    return (0.45 * edge_score) + (0.35 * hit_score) + (0.20 * inner_score), "black_hollow_ok"
+
+
+def black_frame_component_for_union(rect, roi, width, height):
+    if rect is None or roi is None:
+        return False
+    if rect_area(rect) < BLACK_BLOB_AREA_THRESHOLD:
+        return False
+
+    frame_area = max(1, int(width) * int(height))
+    if float(rect_area(rect)) / float(frame_area) > BLACK_FRAME_MAX_IMAGE_AREA_RATIO:
+        return False
+
+    roi_cx, roi_cy = rect_center(roi)
+    cx, cy = geometry_center(rect)
+    max_dx = float(max(1, roi["w"])) * 0.55
+    max_dy = float(max(1, roi["h"])) * 0.55
+    if abs(cx - roi_cx) > max_dx or abs(cy - roi_cy) > max_dy:
+        return False
+
+    return True
+
+
 def select_black_frame(img, roi, width, height):
     blobs, err = safe_find_blobs(
         img,
@@ -880,8 +1149,8 @@ def select_black_frame(img, roi, width, height):
         roi=roi,
         pixels_threshold=BLACK_BLOB_PIXELS_THRESHOLD,
         area_threshold=BLACK_BLOB_AREA_THRESHOLD,
-        merge=True,
-        margin=BLACK_MERGE_MARGIN,
+        merge=False,
+        margin=0,
     )
     if err:
         return None, 0.0, "black_blob_error"
@@ -889,6 +1158,7 @@ def select_black_frame(img, roi, width, height):
     rects = []
     best = None
     best_score = -1.0
+    reject_reason = "black_frame_miss"
 
     for blob in blobs:
         rect = attach_blob_geometry(blob_rect(blob, width, height), blob)
@@ -896,114 +1166,56 @@ def select_black_frame(img, roi, width, height):
             continue
         rects.append(rect)
 
+        area_reason = black_frame_image_area_reason(rect, width, height)
+        if area_reason:
+            reject_reason = area_reason
+            continue
+
         score = black_frame_score(rect, roi)
+        if score < 0.0:
+            reject_reason = "black_frame_score_low"
+            continue
+        hollow_score, hollow_reason = black_hollow_score(img, rect, width, height)
+        if hollow_score < 0.0:
+            reject_reason = hollow_reason
+            continue
+        score = (0.65 * score) + (0.35 * hollow_score)
         if score > best_score:
             best_score = score
             best = rect
 
     if best is not None and best_score >= 0.35:
-        return best, best_score, "black_frame_blob"
+        return best, best_score, "black_frame_hollow_blob"
 
     # Some tape frames return as separate edge blobs. A conservative union keeps
     # the probe usable without adding a full contour pipeline.
     union = None
     for rect in rects:
-        if rect_area(rect) < BLACK_BLOB_AREA_THRESHOLD:
+        if not black_frame_component_for_union(rect, roi, width, height):
             continue
         union = rect_union(union, rect)
 
     union = clamp_rect(union, width, height)
+    if union is None:
+        return None, 0.0, reject_reason
+
+    union_area_reason = black_frame_image_area_reason(union, width, height)
+    if union_area_reason:
+        return None, 0.0, union_area_reason
+
     union_score = black_frame_score(union, roi)
-    if union is not None and union_score >= 0.35:
-        return union, union_score, "black_frame_union"
+    if union_score < 0.0:
+        return None, 0.0, "black_frame_score_low"
 
-    return None, 0.0, "black_frame_miss"
+    union_hollow_score, union_hollow_reason = black_hollow_score(img, union, width, height)
+    if union_hollow_score < 0.0:
+        return None, 0.0, union_hollow_reason
 
+    union_score = (0.65 * union_score) + (0.35 * union_hollow_score)
+    if union_score >= 0.35:
+        return union, union_score, "black_frame_hollow_union"
 
-def white_paper_score(rect, black_rect):
-    if rect is None or black_rect is None:
-        return -1.0
-
-    if rect["w"] < 30 or rect["h"] < 20:
-        return -1.0
-
-    black_area = max(1, rect_area(black_rect))
-    area_ratio = float(rect_area(rect)) / float(black_area)
-    if area_ratio < 0.12 or area_ratio > 0.90:
-        return -1.0
-
-    width_ratio = float(rect["w"]) / float(max(1, black_rect["w"]))
-    height_ratio = float(rect["h"]) / float(max(1, black_rect["h"]))
-    if width_ratio < 0.35 or width_ratio > 0.96 or height_ratio < 0.28 or height_ratio > 0.96:
-        return -1.0
-
-    margin_left = rect["x"] - black_rect["x"]
-    margin_top = rect["y"] - black_rect["y"]
-    margin_right = (black_rect["x"] + black_rect["w"]) - (rect["x"] + rect["w"])
-    margin_bottom = (black_rect["y"] + black_rect["h"]) - (rect["y"] + rect["h"])
-    if margin_left <= 1 or margin_top <= 1 or margin_right <= 1 or margin_bottom <= 1:
-        return -1.0
-
-    black_cx, black_cy = geometry_center(black_rect)
-    white_cx, white_cy = geometry_center(rect)
-    dx = abs(white_cx - black_cx) / float(max(1, black_rect["w"]))
-    dy = abs(white_cy - black_cy) / float(max(1, black_rect["h"]))
-    if dx > 0.32 or dy > 0.32:
-        return -1.0
-
-    area_score = clamp_float(1.0 - (abs(area_ratio - 0.50) / 0.50), 0.0, 1.0)
-    margin_score = clamp_float(1.0 - ((dx + dy) * 2.0), 0.0, 1.0)
-    size_score = clamp_float(min(width_ratio / 0.70, height_ratio / 0.55), 0.0, 1.0)
-    return (0.45 * area_score) + (0.35 * margin_score) + (0.20 * size_score)
-
-
-def select_white_paper(img, black_rect, width, height):
-    blobs, err = safe_find_blobs(
-        img,
-        WHITE_THRESHOLDS,
-        roi=black_rect,
-        pixels_threshold=WHITE_BLOB_PIXELS_THRESHOLD,
-        area_threshold=WHITE_BLOB_AREA_THRESHOLD,
-        merge=True,
-        margin=WHITE_MERGE_MARGIN,
-    )
-    if err:
-        return None, 0.0, "white_blob_error"
-
-    best = None
-    best_score = -1.0
-    for blob in blobs:
-        rect = attach_blob_geometry(blob_rect(blob, width, height), blob)
-        if rect is None or rect_area(rect) <= 0:
-            continue
-
-        score = white_paper_score(rect, black_rect)
-        if score > best_score:
-            best_score = score
-            best = rect
-
-    if best is not None and best_score >= 0.30:
-        return best, best_score, "white_paper_blob"
-
-    return None, 0.0, "white_paper_miss"
-
-
-def fit_black_white_geometry(black_rect, white_rect, black_quality, white_quality):
-    black_cx, black_cy = geometry_center(black_rect)
-    white_cx, white_cy = geometry_center(white_rect)
-
-    target_x = int(black_cx + (GEOMETRY_GAIN_X * (white_cx - black_cx)) + GEOMETRY_OFFSET_X)
-    target_y = int(black_cy + (GEOMETRY_GAIN_Y * (white_cy - black_cy)) + GEOMETRY_OFFSET_Y)
-
-    dx = abs(white_cx - black_cx) / float(max(1, black_rect["w"]))
-    dy = abs(white_cy - black_cy) / float(max(1, black_rect["h"]))
-    center_score = clamp_float(1.0 - ((dx + dy) * 2.0), 0.0, 1.0)
-    quality = 0.62 + (0.12 * clamp_float(black_quality, 0.0, 1.0))
-    quality += 0.14 * clamp_float(white_quality, 0.0, 1.0)
-    quality += 0.08 * center_score
-    quality = clamp_float(quality, 0.65, 0.86)
-
-    return target_x, target_y, quality
+    return None, 0.0, reject_reason
 
 
 def laser_rect_usable(rect):
@@ -1036,16 +1248,10 @@ def laser_gate_rect_from_target(target, width, height):
     if target is None or target.get("valid", 0) == 0:
         return None, "none", "no_target"
 
-    if target.get("source", "") == "black_frame_fallback":
-        return None, "none", "untrusted_black_fallback"
-    if target.get("source", "") == "black_frame_yolo_constrained":
-        return None, "none", "untrusted_black_yolo"
-
-    for source in ("white_rect", "paper_rect"):
-        rect = target.get(source)
-        gate = inset_rect_px(rect, LASER_PAPER_INSET_PX, width, height)
-        if laser_rect_usable(gate):
-            return gate, source, "paper_gate"
+    rect = target.get("paper_rect")
+    gate = inset_rect_px(rect, LASER_PAPER_INSET_PX, width, height)
+    if laser_rect_usable(gate):
+        return gate, "paper_rect", "paper_gate"
 
     return None, "none", "no_paper_gate"
 
@@ -1113,6 +1319,34 @@ def laser_search_rois(img, ctx, gate_rect, gate_source):
     return rois
 
 
+def laser_candidate_score(rect, pixels, area, aspect, compact, center_x, center_y, search_roi, max_side, local_search):
+    long_side = max(rect["w"], rect["h"])
+    compact_score = clamp_float(compact, 0.0, 1.0)
+    round_score = clamp_float(1.0 / float(max(1.0, aspect)), 0.0, 1.0)
+    size_score = clamp_float(float(pixels) / float(LASER_SCORE_TARGET_PIXELS), 0.0, 1.0)
+    side_score = clamp_float(1.0 - (float(long_side) / float(max(1, max_side)) * 0.55), 0.0, 1.0)
+
+    if local_search != 0 and search_roi is not None:
+        roi_cx, roi_cy = rect_center(search_roi)
+        dx = abs(float(center_x) - float(roi_cx)) / float(max(1, search_roi["w"]))
+        dy = abs(float(center_y) - float(roi_cy)) / float(max(1, search_roi["h"]))
+        proximity_score = clamp_float(1.0 - ((dx + dy) * 2.0), 0.0, 1.0)
+        return (
+            (0.30 * compact_score)
+            + (0.25 * round_score)
+            + (0.20 * size_score)
+            + (0.15 * proximity_score)
+            + (0.10 * side_score)
+        )
+
+    return (
+        (0.35 * compact_score)
+        + (0.30 * round_score)
+        + (0.20 * size_score)
+        + (0.15 * side_score)
+    )
+
+
 def detect_laser_in_roi(img, search_roi, source, gate_rect):
     if search_roi is None or search_roi["w"] < 4 or search_roi["h"] < 4:
         laser = empty_laser()
@@ -1148,7 +1382,8 @@ def detect_laser_in_roi(img, search_roi, source, gate_rect):
     max_side = LASER_TRACK_MAX_SIDE if local_search != 0 else LASER_MAX_SIDE
     max_aspect = LASER_TRACK_MAX_ASPECT if local_search != 0 else LASER_MAX_ASPECT
     min_compact = LASER_TRACK_MIN_COMPACT if local_search != 0 else LASER_MIN_COMPACT
-    max_area = max(LASER_BLOB_AREA_THRESHOLD, int(float(gate_area) * max_area_ratio))
+    area_base = rect_area(search_roi) if local_search != 0 else gate_area
+    max_area = max(LASER_BLOB_AREA_THRESHOLD, int(float(max(1, area_base)) * max_area_ratio))
     reject_reason = "laser_miss"
 
     for blob in blobs:
@@ -1186,7 +1421,18 @@ def detect_laser_in_roi(img, search_roi, source, gate_rect):
             continue
 
         center_x, center_y = geometry_center(rect)
-        score = float(area)
+        score = laser_candidate_score(
+            rect,
+            pixels,
+            area,
+            aspect,
+            compact,
+            center_x,
+            center_y,
+            search_roi,
+            max_side,
+            local_search,
+        )
         if score > best_score:
             best_score = score
             best = {
@@ -1197,6 +1443,7 @@ def detect_laser_in_roi(img, search_roi, source, gate_rect):
                 "aspect": aspect,
                 "center_x": center_x,
                 "center_y": center_y,
+                "score": score,
             }
 
     if best is None:
@@ -1216,7 +1463,7 @@ def detect_laser_in_roi(img, search_roi, source, gate_rect):
         "quality": quality,
         "area": best["area"],
         "source": source,
-        "reason": "laser_blob_center",
+        "reason": "laser_blob_point",
         "rect": best["rect"],
     }
 
@@ -1249,7 +1496,7 @@ def detect_laser(img, ctx, target=None):
     return update_laser_context(ctx, laser, LASER_STATE_LOST, gate_rect, gate_source)
 
 
-def make_target(valid, x, y, quality, source, reason, black_rect=None, paper_rect=None, white_rect=None):
+def make_target(valid, x, y, quality, source, reason, black_rect=None, paper_rect=None):
     return {
         "valid": int(valid),
         "x": int(x),
@@ -1259,7 +1506,6 @@ def make_target(valid, x, y, quality, source, reason, black_rect=None, paper_rec
         "reason": reason,
         "black_rect": black_rect,
         "paper_rect": paper_rect,
-        "white_rect": white_rect,
     }
 
 
@@ -1332,8 +1578,6 @@ def protocol_area_from_target(target):
     area_rect = target.get("black_rect")
     if area_rect is None:
         area_rect = target.get("paper_rect")
-    if area_rect is None:
-        area_rect = target.get("white_rect")
 
     return protocol_area_from_rect(area_rect)
 
@@ -1436,7 +1680,7 @@ def send_empty_heartbeat(seq):
         return seq
 
 
-def refine_roi(img, roi):
+def refine_roi(img, roi, yolo_rect=None):
     if roi is None:
         target = empty_target()
         target["reason"] = "no_roi"
@@ -1450,229 +1694,57 @@ def refine_roi(img, roi):
         target["reason"] = "roi_small"
         return target
 
-    black_rect, black_quality, black_reason = select_black_frame(img, roi, width, height)
+    black_search_roi = make_black_search_roi(roi, yolo_rect, width, height)
+    if black_search_roi is None:
+        target = empty_target()
+        target["reason"] = "black_search_roi_small"
+        return target
+
+    black_rect, black_quality, black_reason = select_black_frame(img, black_search_roi, width, height)
     if black_rect is None:
         target = empty_target()
         target["reason"] = black_reason
         return target
 
-    white_rect, white_quality, white_reason = select_white_paper(img, black_rect, width, height)
-    if white_rect is not None:
-        target_x, target_y, quality = fit_black_white_geometry(
-            black_rect,
-            white_rect,
-            black_quality,
-            white_quality,
-        )
-        return make_target(
-            1,
-            target_x,
-            target_y,
-            quality,
-            "black_white_geometry",
-            "{} {}".format(black_reason, white_reason),
-            black_rect=black_rect,
-            paper_rect=white_rect,
-            white_rect=white_rect,
-        )
-
+    center_x, center_y, center_source = target_center_from_black_rect(black_rect)
     paper_rect = inset_rect(black_rect, 0.17, 0.20)
     paper_rect = clamp_rect(paper_rect, width, height)
     if paper_rect is None or paper_rect["w"] < 12 or paper_rect["h"] < 12:
-        cx, cy = rect_center(black_rect)
         return make_target(
             1,
-            cx,
-            cy,
+            center_x,
+            center_y,
             0.45,
-            "black_frame_fallback",
-            "{} paper_rect_small".format(white_reason),
+            "black_frame_hollow",
+            "{} {} paper_rect_small".format(black_reason, center_source),
             black_rect=black_rect,
             paper_rect=paper_rect,
         )
 
-    cx, cy = rect_center(paper_rect)
     fallback_quality = clamp_float(0.45 + (0.20 * black_quality), 0.45, 0.65)
     return make_target(
         1,
-        cx,
-        cy,
+        center_x,
+        center_y,
         fallback_quality,
-        "black_frame_fallback",
-        "{} {}".format(black_reason, white_reason),
+        "black_frame_hollow",
+        "{} {} paper_gate_inset".format(black_reason, center_source),
         black_rect=black_rect,
         paper_rect=paper_rect,
     )
 
 
 def refine_hit(target):
-    if target.get("source", "") == "black_frame_fallback":
-        return False
     return target.get("valid", 0) != 0 and target.get("quality", 0.0) >= REFINE_MIN_QUALITY
-
-
-def make_target_from_yolo(ctx, img, reason):
-    if ctx is None:
-        return empty_target()
-
-    rect = ctx.get("last_yolo_rect")
-    if rect is None:
-        target = empty_target()
-        target["reason"] = "no_yolo_rect"
-        return target
-
-    age_frames = int(ctx.get("frame_count", 0)) - int(ctx.get("last_yolo_frame", -YOLO_FALLBACK_KEEP_FRAMES))
-    if age_frames < 0 or age_frames > YOLO_FALLBACK_KEEP_FRAMES:
-        target = empty_target()
-        target["reason"] = "stale_yolo"
-        return target
-
-    width = img_width(img)
-    height = img_height(img)
-    rect = clamp_rect(rect, width, height)
-    if rect is None:
-        target = empty_target()
-        target["reason"] = "bad_yolo_rect"
-        return target
-
-    roi = make_roi_from_rect(rect, width, height)
-    if roi is None:
-        roi = rect
-
-    cx, cy = rect_center(rect)
-    return make_target(
-        1,
-        cx,
-        cy,
-        REFINE_MIN_QUALITY,
-        "yolo_fallback",
-        reason,
-        paper_rect=roi,
-    )
-
-
-def recent_yolo_roi(ctx, img):
-    if ctx is None:
-        return None
-
-    rect = ctx.get("last_yolo_rect")
-    if rect is None:
-        return None
-
-    age_frames = int(ctx.get("frame_count", 0)) - int(ctx.get("last_yolo_frame", -YOLO_FALLBACK_KEEP_FRAMES))
-    if age_frames < 0 or age_frames > YOLO_FALLBACK_KEEP_FRAMES:
-        return None
-
-    width = img_width(img)
-    height = img_height(img)
-    rect = clamp_rect(rect, width, height)
-    if rect is None:
-        return None
-
-    roi = make_roi_from_rect(rect, width, height)
-    if roi is None:
-        return rect
-    return roi
-
-
-def promote_black_frame_with_yolo(ctx, img, target):
-    if target is None or target.get("source", "") != "black_frame_fallback":
-        return target
-
-    black_rect = target.get("black_rect")
-    if black_rect is None:
-        return target
-
-    yolo_rect = ctx.get("last_yolo_rect") if ctx is not None else None
-    if yolo_rect is None:
-        target["reason"] = "{} no_recent_yolo".format(target.get("reason", ""))
-        return target
-
-    age_frames = int(ctx.get("frame_count", 0)) - int(ctx.get("last_yolo_frame", -YOLO_FALLBACK_KEEP_FRAMES))
-    if age_frames < 0 or age_frames > YOLO_FALLBACK_KEEP_FRAMES:
-        target["reason"] = "{} stale_yolo".format(target.get("reason", ""))
-        return target
-
-    width = img_width(img)
-    height = img_height(img)
-    black_rect = clamp_rect(black_rect, width, height)
-    yolo_rect = clamp_rect(yolo_rect, width, height)
-    if black_rect is None or yolo_rect is None:
-        target["reason"] = "{} bad_constraint_rect".format(target.get("reason", ""))
-        return target
-
-    yolo_cx, yolo_cy = rect_center(yolo_rect)
-    if not rect_contains_point(black_rect, yolo_cx, yolo_cy):
-        target["reason"] = "{} yolo_outside_black".format(target.get("reason", ""))
-        return target
-
-    black_cx, black_cy = geometry_center(black_rect)
-    center_dx = abs(yolo_cx - black_cx) / float(max(1, black_rect["w"]))
-    center_dy = abs(yolo_cy - black_cy) / float(max(1, black_rect["h"]))
-    if center_dx > BLACK_YOLO_CENTER_MAX_RATIO or center_dy > BLACK_YOLO_CENTER_MAX_RATIO:
-        target["reason"] = "{} yolo_far_from_black".format(target.get("reason", ""))
-        return target
-
-    area_ratio = float(rect_area(black_rect)) / float(max(1, rect_area(yolo_rect)))
-    if area_ratio < BLACK_YOLO_MIN_AREA_RATIO or area_ratio > BLACK_YOLO_MAX_AREA_RATIO:
-        target["reason"] = "{} yolo_black_area_ratio".format(target.get("reason", ""))
-        return target
-
-    if black_rect["w"] < int(float(yolo_rect["w"]) * BLACK_YOLO_MIN_SIZE_RATIO):
-        target["reason"] = "{} black_w_small_for_yolo".format(target.get("reason", ""))
-        return target
-    if black_rect["h"] < int(float(yolo_rect["h"]) * BLACK_YOLO_MIN_SIZE_RATIO):
-        target["reason"] = "{} black_h_small_for_yolo".format(target.get("reason", ""))
-        return target
-
-    target["black_rect"] = black_rect
-    target["source"] = "black_frame_yolo_constrained"
-    target["quality"] = clamp_float(max(target.get("quality", 0.0), REFINE_MIN_QUALITY + 0.05), 0.0, 0.70)
-    target["reason"] = "{} yolo_constrained".format(target.get("reason", ""))
-    return target
-
-
-def guard_roi_before_refine(ctx, img):
-    if ctx is None:
-        return ""
-
-    width = img_width(img)
-    height = img_height(img)
-    roi = clamp_rect(ctx.get("roi"), width, height)
-    if roi is None:
-        ctx["roi"] = None
-        return ""
-
-    ctx["roi"] = roi
-    roi_area = max(1, rect_area(roi))
-    yolo_roi = recent_yolo_roi(ctx, img)
-    if yolo_roi is not None:
-        yolo_area = max(1, rect_area(yolo_roi))
-        overlap = rect_intersection_area(roi, yolo_roi)
-        if overlap <= 0 or float(roi_area) > (float(yolo_area) * ROI_HARD_MAX_YOLO_AREA_RATIO):
-            ctx["roi"] = yolo_roi
-            ctx["roi_update_frame"] = ctx["frame_count"]
-            ctx["last_rescan_reason"] = "roi_guard_yolo_reset"
-            return "roi_guard_yolo_reset"
-        return ""
-
-    image_area = max(1, width * height)
-    if float(roi_area) > (float(image_area) * ROI_HARD_MAX_IMAGE_AREA_RATIO):
-        ctx["roi"] = None
-        ctx["last_rescan_reason"] = "roi_guard_full_clear"
-        return "roi_guard_full_clear"
-
-    return ""
 
 
 def make_roi_from_refine_target(target, current_roi, width, height):
     cx = target["x"]
     cy = target["y"]
     black_rect = target.get("black_rect")
-    source = target.get("source", "")
 
     if black_rect is not None:
-        scale = ROI_GEOMETRY_SCALE if source == "black_white_geometry" else ROI_FALLBACK_SCALE
+        scale = ROI_FALLBACK_SCALE
         roi_w = int(float(black_rect["w"]) * scale)
         roi_h = int(float(black_rect["h"]) * scale)
     elif current_roi is not None:
@@ -1685,104 +1757,57 @@ def make_roi_from_refine_target(target, current_roi, width, height):
     return rect_from_center(cx, cy, roi_w, roi_h, width, height)
 
 
-def constrained_black_roi_update_allowed(ctx, img, target, roi):
-    if target.get("black_rect") is None:
-        return False
-
-    yolo_roi = recent_yolo_roi(ctx, img)
-    if yolo_roi is None:
-        return False
-
-    width = img_width(img)
-    height = img_height(img)
-    yolo_rect = clamp_rect(ctx.get("last_yolo_rect"), width, height) if ctx is not None else None
-    if yolo_rect is None:
-        return False
-
-    yolo_cx, yolo_cy = rect_center(yolo_rect)
-    if not rect_contains_point(roi, yolo_cx, yolo_cy):
-        return False
-
-    if rect_intersection_area(roi, yolo_roi) <= 0:
-        return False
-
-    image_area = max(1, width * height)
-    roi_area = max(1, rect_area(roi))
-    if float(roi_area) > (float(image_area) * ROI_HARD_MAX_IMAGE_AREA_RATIO):
-        return False
-
-    return True
-
-
 def update_roi_from_refine(ctx, img, target):
     if not refine_hit(target):
-        return False
-
-    source = target.get("source", "")
-    if source != "black_white_geometry" and source != "black_frame_yolo_constrained":
         return False
 
     roi = make_roi_from_refine_target(target, ctx.get("roi"), img_width(img), img_height(img))
     if roi is None:
         return False
-    if source == "black_frame_yolo_constrained":
-        if not constrained_black_roi_update_allowed(ctx, img, target, roi):
-            return False
 
     ctx["roi"] = roi
     ctx["roi_update_frame"] = ctx["frame_count"]
     return True
 
 
-def maybe_expand_roi_with_yolo(ctx, yolo_roi, target=None):
+def maybe_expand_roi_with_yolo(ctx, yolo_roi):
     if yolo_roi is None:
-        return "yolo_no_roi"
+        return
 
-    if target is None:
-        target = ctx.get("last_target", empty_target())
+    target = ctx.get("last_target", empty_target())
     if not refine_hit(target):
         ctx["roi"] = yolo_roi
         ctx["roi_update_frame"] = ctx["frame_count"]
-        return "yolo_reset_refine_miss"
+        return
+
+    if target.get("quality", 0.0) > YOLO_CONFIRM_EXPAND_MAX_QUALITY:
+        return
 
     current_roi = ctx.get("roi")
     if current_roi is None:
-        ctx["roi"] = yolo_roi
-        ctx["roi_update_frame"] = ctx["frame_count"]
-        return "yolo_reset_no_roi"
+        return
 
     overlap = rect_intersection_area(current_roi, yolo_roi)
     contains_target = rect_contains_point(yolo_roi, target["x"], target["y"])
-    current_area = max(1, rect_area(current_roi))
-    yolo_area = max(1, rect_area(yolo_roi))
-    union_area = max(1, current_area + yolo_area - overlap)
-    iou = float(overlap) / float(union_area)
-    roi_too_large = float(current_area) > (float(yolo_area) * YOLO_FORCE_RESET_MAX_AREA_RATIO)
-    yolo_cx, yolo_cy = rect_center(yolo_roi)
-    center_dx = abs(int(target["x"]) - yolo_cx) / float(max(1, yolo_roi["w"]))
-    center_dy = abs(int(target["y"]) - yolo_cy) / float(max(1, yolo_roi["h"]))
-    far_from_yolo = (center_dx > YOLO_FORCE_RESET_CENTER_RATIO) or (center_dy > YOLO_FORCE_RESET_CENTER_RATIO)
+    if overlap <= 0 and not contains_target:
+        return
 
-    if (not contains_target) or (overlap <= 0) or (iou < YOLO_FORCE_RESET_MIN_IOU) or roi_too_large or far_from_yolo:
-        ctx["roi"] = yolo_roi
-        ctx["roi_update_frame"] = ctx["frame_count"]
-        return "yolo_force_reset"
+    width = CAPTURE_WIDTH
+    height = CAPTURE_HEIGHT
+    merged = clamp_rect(rect_union(current_roi, yolo_roi), width, height)
+    if merged is None:
+        return
 
-    if target.get("quality", 0.0) > YOLO_CONFIRM_EXPAND_MAX_QUALITY:
-        return "yolo_keep_refine"
+    max_w = min(width, max(current_roi["w"] * 2, ROI_TRACK_MIN_W))
+    max_h = min(height, max(current_roi["h"] * 2, ROI_TRACK_MIN_H))
+    if merged["w"] > max_w or merged["h"] > max_h:
+        return
 
-    return "yolo_keep_refine"
+    ctx["roi"] = merged
+    ctx["roi_update_frame"] = ctx["frame_count"]
 
 
-def yolo_reset_reason(reason):
-    return (
-        reason == "yolo_force_reset"
-        or reason == "yolo_reset_refine_miss"
-        or reason == "yolo_reset_no_roi"
-    )
-
-
-def run_yolo_scan(ctx, img, apply_roi=True, target=None):
+def run_yolo_scan(ctx, img, apply_roi=True):
     ctx["yolo_frames"] += 1
     ctx["last_yolo_frame"] = ctx["frame_count"]
     objects = ctx["detector"].detect(img, conf_th=CONF_THRESHOLD, iou_th=IOU_THRESHOLD)
@@ -1792,7 +1817,6 @@ def run_yolo_scan(ctx, img, apply_roi=True, target=None):
     best, raw_count, candidate_count = select_best_object(objects)
     if best is None:
         ctx["yolo_miss"] += 1
-        ctx["last_yolo_rect"] = None
         ctx["last_yolo_seed_target"] = empty_uart_target()
         ctx["last_rescan_reason"] = "yolo_miss raw={} cand={}".format(raw_count, candidate_count)
         return False
@@ -1803,7 +1827,6 @@ def run_yolo_scan(ctx, img, apply_roi=True, target=None):
     roi = make_roi_from_rect(rect, width, height)
     if roi is None:
         ctx["yolo_miss"] += 1
-        ctx["last_yolo_rect"] = None
         ctx["last_yolo_seed_target"] = empty_uart_target()
         ctx["last_rescan_reason"] = "bad_yolo_rect"
         return False
@@ -1817,7 +1840,8 @@ def run_yolo_scan(ctx, img, apply_roi=True, target=None):
         ctx["refine_miss"] = 0
         ctx["last_rescan_reason"] = "yolo_hit_seed"
     else:
-        ctx["last_rescan_reason"] = maybe_expand_roi_with_yolo(ctx, roi, target)
+        maybe_expand_roi_with_yolo(ctx, roi)
+        ctx["last_rescan_reason"] = "yolo_hit_confirm"
     return True
 
 
@@ -1923,17 +1947,12 @@ def draw_overlay(ctx, img, state):
         draw_labeled_rect(img, ctx.get("last_yolo_rect"), image.COLOR_RED, "YOLO")
         draw_labeled_rect(img, ctx.get("roi"), COLOR_YELLOW, "ROI")
         black_rect = target.get("black_rect")
-        white_rect = target.get("white_rect")
         laser_gate = ctx.get("laser_gate")
         draw_rect_dict(img, black_rect, image.COLOR_WHITE, thickness=2)
-        draw_rect_dict(img, white_rect, COLOR_GREEN, thickness=2)
         draw_rect_dict(img, laser_gate, COLOR_BLUE, thickness=2)
         if black_rect is not None:
             black_cx, black_cy = geometry_center(black_rect)
             draw_cross(img, black_cx, black_cy, image.COLOR_WHITE, size=8, thickness=2)
-        if white_rect is not None:
-            white_cx, white_cy = geometry_center(white_rect)
-            draw_cross(img, white_cx, white_cy, COLOR_GREEN, size=8, thickness=2)
 
         if target["valid"] != 0:
             draw_cross(img, target["x"], target["y"], COLOR_BLUE)
@@ -2110,47 +2129,25 @@ def main():
                     continue
                 update_frame_stats(ctx)
 
-                guard_reason = guard_roi_before_refine(ctx, current_img)
-                if guard_reason:
-                    refine_target = empty_target()
-                    refine_target["reason"] = guard_reason
-                else:
-                    refine_target = refine_roi(current_img, ctx.get("roi"))
-                    refine_target = promote_black_frame_with_yolo(ctx, current_img, refine_target)
-                update_refine_stats(ctx, refine_target)
-                refine_ok = refine_hit(refine_target)
-
-                yolo_needed = rescan_due(ctx)
-                if not refine_ok and ctx["refine_miss"] > 0:
-                    if refine_target.get("source", "") == "black_frame_fallback" and recent_yolo_roi(ctx, current_img) is not None:
-                        if not yolo_needed:
-                            ctx["last_rescan_reason"] = "black_fallback_yolo_hold"
-                    else:
-                        ctx["last_rescan_reason"] = "refine_miss_{}".format(ctx["refine_miss"])
-                        yolo_needed = True
-
-                if yolo_needed:
-                    yolo_hit = run_yolo_scan(ctx, current_img, apply_roi=(not refine_ok), target=refine_target)
-                    if refine_ok and yolo_hit and yolo_reset_reason(ctx.get("last_rescan_reason", "")):
-                        refine_target = empty_target()
-                        refine_target["reason"] = ctx.get("last_rescan_reason", "yolo_reset")
-                        refine_ok = False
-
-                target = refine_target
-                target_ok = refine_ok
-                if not target_ok:
-                    target = make_target_from_yolo(ctx, current_img, "refine_miss_yolo_fallback")
-                    target_ok = refine_hit(target)
-
+                target = refine_roi(current_img, ctx.get("roi"), ctx.get("last_yolo_rect"))
                 ctx["last_target"] = target
+                update_refine_stats(ctx, target)
+                target_ok = refine_hit(target)
                 if target_ok:
                     ctx["last_laser"] = detect_laser(current_img, ctx, target)
-                    if target.get("source", "") != "yolo_fallback":
-                        update_roi_from_refine(ctx, current_img, target)
-                    seq = send_uart_pair(ctx, seq, make_uart_pair_from_refine(target, ctx["last_laser"]), target.get("source", "refine"))
+                    update_roi_from_refine(ctx, current_img, target)
+                    seq = send_uart_pair(ctx, seq, make_uart_pair_from_refine(target, ctx["last_laser"]), "refine")
                 else:
                     reset_laser_context(ctx, LASER_STATE_NO_TARGET, "refine_miss")
                     seq = send_empty(ctx, seq, "refine_miss")
+
+                yolo_needed = rescan_due(ctx)
+                if not target_ok and ctx["refine_miss"] > 0:
+                    ctx["last_rescan_reason"] = "refine_miss_{}".format(ctx["refine_miss"])
+                    yolo_needed = True
+
+                if yolo_needed:
+                    run_yolo_scan(ctx, current_img, apply_roi=(not target_ok))
 
                 if not target_ok and ctx["refine_miss"] >= REFINE_MAX_MISS_FRAMES:
                     state = enter_state(ctx, state, STATE_ROI_LOST, target["reason"])
