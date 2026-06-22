@@ -1,0 +1,19 @@
+id: black_frame_center
+name: Black Frame Center
+name[zh]: 黑框中心识别
+version: 0.1.0
+icon: ''
+author: 25e-team
+desc: Detect target paper black frame and output center point for MaixCAM2 aiming.
+desc[zh]: 识别靶纸黑色外框并输出中心点，供 MaixCAM2 瞄准调试使用。
+files:
+  - config.py
+  - vision_common.py
+  - vision_black_frame.py
+  - vision_tracker.py
+  - overlay.py
+  - protocol.py
+  - vision_laser.py
+  - comm.py
+  - main.py
+  - README.md
